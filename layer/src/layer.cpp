@@ -31,6 +31,7 @@
 #include <vulkan/vk_layer.h>
 
 #include "nvsdk_ngx_vk.h"
+#include "obj_match.h"
 #include "nvsdk_ngx_helpers_vk.h"
 
 // AMD FidelityFX API (FSR 3.1). Headers only: amd_fidelityfx_vk.dll is loaded at run time.
@@ -2563,7 +2564,8 @@ const uint32_t kObjFsSpirv[] = {
 };
 constexpr uint32_t kObjSlots = 16;  // see kMvSlots
 constexpr uint32_t kObjMax = 16384;      // instances per frame
-constexpr float kObjMatchDist = 2.f;     // world units per frame
+using objmatch::kObjMatchDist;
+using objmatch::kObjMaxSearch;
 constexpr uint64_t kObjMeshKeep = 300;   // frames a mesh stays "moving" after it last moved
 
 std::unordered_map<uint64_t, uint64_t> g_movingMeshes;  // mesh -> last frame it was seen moving
@@ -2573,7 +2575,6 @@ struct ObjFrame {
     std::set<std::pair<VkBuffer, VkDeviceSize>> seen;  // depth prepass + colour pass draw the same
     uint32_t instances = 0;
 } g_objFrame;
-std::unordered_map<uint64_t, std::vector<std::array<float, 16>>> g_objPrev;  // mesh -> last frame's matrices
 uint64_t g_objPrevFrame = UINT64_MAX;
 struct ObjStats {
     uint64_t frames = 0, draws = 0, drawn = 0, instances = 0, moved = 0, unmatched = 0;
@@ -2905,75 +2906,139 @@ bool RecordObjectPass(DeviceData* d, VkCommandBuffer cb, CmdState& cs, VkImageVi
 }
 
 // At submit: fill last frame's model matrix for every replayed instance (or this frame's when the
-// object can't be matched, which leaves it with camera motion only).
+// object can't be matched, which leaves it with camera motion only). Matching: obj_match.h.
+// The buffers below are kept between frames (cleared, not freed): at 10000+ vehicles, per-frame
+// allocations would cost more than the matching itself.
+struct ObjMatchState {
+    std::unordered_map<uint64_t, std::vector<objmatch::PrevInst>> prev, next;  // mesh -> copies
+    objmatch::ExactTable prevExact, nextExact;
+    struct Cur {
+        float m[16];
+        bool valid;
+    };
+    std::vector<Cur> cur;                 // this frame's instances, draw after draw
+    std::vector<uint32_t> drawFirst;      // first entry in `cur` of each draw
+    std::unordered_map<uint64_t, std::vector<uint32_t>> meshDraws;  // mesh -> its draws
+    std::vector<float> trans;
+    std::vector<int> match;
+    std::vector<uint32_t> idx;
+    std::vector<char> copy;
+} g_om;
+
+uint64_t ObjExactKey(const float* m) {
+    uint32_t x, y, z;
+    std::memcpy(&x, &m[12], 4);
+    std::memcpy(&y, &m[13], 4);
+    std::memcpy(&z, &m[14], 4);
+    return Mix(Mix(Mix(0x6a09e667f3bcc908ull, x), y), z);
+}
+
 void ObjFillPrev(CmdState& cs) {
     if (!cs.objPending || !g_dlss.objPtr) return;
     cs.objPending = false;
+    ObjMatchState& s = g_om;
     bool havePrev = g_objPrevFrame != UINT64_MAX && g_objPrevFrame + 1 == g_frame;
-    std::unordered_map<uint64_t, std::vector<std::array<float, 16>>> next;
-    uint64_t moved = 0, unmatched = 0, total = 0;
-    char* base = g_dlss.objPtr + (size_t)cs.objSlot * kObjMax * 64;
-    // last frame's copies by exact position: parked/stopped copies are found without a search
-    auto exactKey = [](uint64_t mesh, const float* m) {
-        uint32_t x, y, z;
-        std::memcpy(&x, &m[12], 4);
-        std::memcpy(&y, &m[13], 4);
-        std::memcpy(&z, &m[14], 4);
-        return Mix(Mix(Mix(mesh, x), y), z);
-    };
-    std::unordered_map<uint64_t, const float*> exact;
-    if (havePrev)
-        for (const auto& [mesh, list] : g_objPrev)
-            for (const auto& m : list) exact.emplace(exactKey(mesh, m.data()), m.data());
-    uint64_t drawn = 0;
-    thread_local std::vector<char> copy;  // this draw's instance data, read out of the game's memory at once
-    for (const ObjDraw& od : cs.objDraws) {
+    if (!havePrev) {
+        for (auto& [m, v] : s.prev) v.clear();
+        s.prevExact.Reset(0);
+    }
+    // 1. Read every replayed instance's matrix (each draw all at once, or not at all).
+    s.cur.clear();
+    s.drawFirst.resize(cs.objDraws.size());
+    for (auto& [m, v] : s.meshDraws) v.clear();
+    for (uint32_t di = 0; di < (uint32_t)cs.objDraws.size(); ++di) {
+        const ObjDraw& od = cs.objDraws[di];
+        s.drawFirst[di] = (uint32_t)s.cur.size();
+        s.meshDraws[od.mesh].push_back(di);
         size_t span = 0;
         for (int c = 0; c < 4; ++c) span = std::max(span, (size_t)od.layout.colOffset[c] + 16);
         if (od.instances) span += (size_t)(od.instances - 1) * od.layout.stride;
-        char* src = od.instances ? RefData(od.mdlBuf, od.mdlOff, span) : nullptr;  // all of it, or none
+        char* src = od.instances ? RefData(od.mdlBuf, od.mdlOff, span) : nullptr;
         if (src) {
-            copy.resize(span);
-            CopyFromMapped(copy.data(), src, span);
-            src = copy.data();
+            s.copy.resize(span);
+            CopyFromMapped(s.copy.data(), src, span);
+            src = s.copy.data();
         }
-        auto& list = next[od.mesh];
-        auto pp = havePrev ? g_objPrev.find(od.mesh) : g_objPrev.end();
-        bool anyMoved = false;
         for (uint32_t i = 0; i < od.instances; ++i) {
-            float cur[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+            ObjMatchState::Cur c{{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}, src != nullptr};
             if (src)
-                for (int c = 0; c < 4; ++c)
-                    std::memcpy(cur + c * 4, src + (size_t)i * od.layout.stride + od.layout.colOffset[c], 16);
-            const float* prev = cur;
-            auto ex = src && havePrev ? exact.find(exactKey(od.mesh, cur)) : exact.end();
-            if (ex != exact.end()) prev = ex->second;
-            else if (src && pp != g_objPrev.end()) {
-                float best = kObjMatchDist * kObjMatchDist;
-                for (const auto& m : pp->second) {
-                    float dx = m[12] - cur[12], dy = m[13] - cur[13], dz = m[14] - cur[14];
-                    float d2 = dx * dx + dy * dy + dz * dz;
-                    if (d2 < best) best = d2, prev = m.data();
-                }
-            }
-            if (prev == cur) ++unmatched;
-            else if (std::memcmp(prev, cur, 64) != 0) ++moved, anyMoved = true;
-            std::memcpy(base + (size_t)(od.dst + i) * 64, prev, 64);
-            std::array<float, 16> a;
-            std::memcpy(a.data(), cur, 64);
-            list.push_back(a);
-            ++total;
-        }
-        // Only draws with a moving instance: for the others, the camera pass already has the full motion.
-        // (object_mv.vert drops the instances that didn't move in the draws that remain.)
-        if (anyMoved) {
-            auto* ic = reinterpret_cast<VkDrawIndexedIndirectCommand*>(
-                g_dlss.objIndPtr + ((size_t)cs.objSlot * kObjMax + od.cmd) * sizeof(VkDrawIndexedIndirectCommand));
-            ic->instanceCount = od.instances;  // the same field in VkDrawIndirectCommand
-            ++drawn;
+                for (int k = 0; k < 4; ++k)
+                    std::memcpy(c.m + k * 4, src + (size_t)i * od.layout.stride + od.layout.colOffset[k], 16);
+            s.cur.push_back(c);
         }
     }
-    g_objPrev = std::move(next);
+    // 2. Match per mesh (its copies can be spread over several draws), 3. write each instance's previous
+    // matrix: last frame's copy, or its own (no motion) if it has none.
+    for (auto& [m, v] : s.next) v.clear();
+    s.nextExact.Reset(s.cur.size());
+    std::vector<char> drawMoved(cs.objDraws.size(), 0);
+    uint64_t moved = 0, unmatched = 0, total = 0;
+    uint32_t predicted = 0;
+    char* base = g_dlss.objPtr + (size_t)cs.objSlot * kObjMax * 64;
+    for (auto& [mesh, draws] : s.meshDraws) {
+        if (draws.empty()) continue;
+        s.idx.clear();
+        for (uint32_t di : draws)
+            for (uint32_t i = 0; i < cs.objDraws[di].instances; ++i) s.idx.push_back(s.drawFirst[di] + i);
+        auto pp = s.prev.find(mesh);
+        std::vector<objmatch::PrevInst>* prev = pp != s.prev.end() && !pp->second.empty() ? &pp->second : nullptr;
+        s.match.assign(s.idx.size(), -1);
+        if (prev) {
+            s.trans.resize(s.idx.size() * 3);
+            for (size_t i = 0; i < s.idx.size(); ++i) std::memcpy(&s.trans[i * 3], &s.cur[s.idx[i]].m[12], 12);
+            objmatch::MeshGrids grids;
+            objmatch::MatchAll(s.trans.data(), (uint32_t)s.idx.size(), *prev, grids,
+                               [&](uint32_t i) -> int {
+                                   const auto& c = s.cur[s.idx[i]];
+                                   if (!c.valid) return -1;
+                                   int k = s.prevExact.Find(ObjExactKey(c.m), mesh);
+                                   return k >= 0 && (size_t)k < prev->size() ? k : -1;
+                               },
+                               s.match, &predicted);
+        }
+        auto& list = s.next[mesh];
+        uint32_t di = 0;
+        for (size_t i = 0; i < s.idx.size(); ++i) {
+            const auto& c = s.cur[s.idx[i]];
+            int k = c.valid ? s.match[i] : -1;  // never pair what we couldn't read
+            while (di + 1 < draws.size() && s.idx[i] >= s.drawFirst[draws[di + 1]]) ++di;
+            const ObjDraw& od = cs.objDraws[draws[di]];
+            uint32_t inst = s.idx[i] - s.drawFirst[draws[di]];
+            const float* prevM = k >= 0 ? (*prev)[k].m : c.m;
+            if (k < 0) ++unmatched;
+            else if (std::memcmp(prevM, c.m, 64) != 0) ++moved, drawMoved[draws[di]] = 1;
+            // A draw is read all or none, so an unread draw has no matched instance and stays disabled.
+            std::memcpy(base + (size_t)(od.dst + inst) * 64, prevM, 64);
+            if (c.valid) {
+                objmatch::PrevInst pi{};
+                std::memcpy(pi.m, c.m, 64);
+                if (k >= 0)
+                    for (int a = 0; a < 3; ++a) pi.vel[a] = c.m[12 + a] - (*prev)[k].m[12 + a];
+                s.nextExact.Insert(ObjExactKey(c.m), mesh, (uint32_t)list.size());
+                list.push_back(pi);
+            }
+            ++total;
+        }
+    }
+    // Only draws with a moving instance: for the others, the camera pass already has the full motion.
+    // (object_mv.vert drops the instances that didn't move in the draws that remain.)
+    uint64_t drawn = 0;
+    for (uint32_t di = 0; di < (uint32_t)cs.objDraws.size(); ++di) {
+        if (!drawMoved[di]) continue;
+        const ObjDraw& od = cs.objDraws[di];
+        auto* ic = reinterpret_cast<VkDrawIndexedIndirectCommand*>(
+            g_dlss.objIndPtr + ((size_t)cs.objSlot * kObjMax + od.cmd) * sizeof(VkDrawIndexedIndirectCommand));
+        ic->instanceCount = od.instances;  // the same field in VkDrawIndirectCommand
+        ++drawn;
+    }
+    std::swap(s.prev, s.next);
+    std::swap(s.prevExact, s.nextExact);
+    if (g_frame % 600 == 0) {  // forget meshes that are gone
+        for (auto it = s.prev.begin(); it != s.prev.end();) it = it->second.empty() ? s.prev.erase(it) : std::next(it);
+        for (auto it = s.meshDraws.begin(); it != s.meshDraws.end();)
+            it = it->second.empty() ? s.meshDraws.erase(it) : std::next(it);
+        s.next.clear();
+    }
     g_objPrevFrame = g_frame;
     ++g_objStats.frames;
     g_objStats.draws += cs.objDraws.size();
@@ -2983,11 +3048,12 @@ void ObjFillPrev(CmdState& cs) {
     g_objStats.unmatched += unmatched;
     if (LogFrame(g_frame))
         Log("[obj] frame %llu: %zu draws (%llu with moving instances drawn), %llu instances of %zu moving "
-            "meshes; %llu moved, %llu unmatched (totals: %llu frames, %llu instances, %llu moved)",
+            "meshes; %llu moved (%u found by their speed), %llu unmatched (totals: %llu frames, %llu instances, "
+            "%llu moved)",
             (unsigned long long)g_frame, cs.objDraws.size(), (unsigned long long)drawn, (unsigned long long)total,
-            g_movingMeshes.size(),
-            (unsigned long long)moved, (unsigned long long)unmatched, (unsigned long long)g_objStats.frames,
-            (unsigned long long)g_objStats.instances, (unsigned long long)g_objStats.moved);
+            g_movingMeshes.size(), (unsigned long long)moved, predicted, (unsigned long long)unmatched,
+            (unsigned long long)g_objStats.frames, (unsigned long long)g_objStats.instances,
+            (unsigned long long)g_objStats.moved);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -6557,7 +6623,7 @@ void ProbeReport() {
                 float dx = p->x - c.x, dy = p->y - c.y, dz = p->z - c.z;
                 best = std::min(best, dx * dx + dy * dy + dz * dz);
             }
-            if (best > 1e-8f && best < kObjMatchDist * kObjMatchDist) {
+            if (best > 1e-8f && best < kObjMaxSearch * kObjMaxSearch) {
                 g_movingMeshes[c.mesh] = g_frame;
                 ++moved;
             }
