@@ -1,0 +1,15 @@
+#version 450
+// Copies the game's scene depth into an R32F image of ours, right before the game's tonemap pass,
+// while it certainly holds this frame's scene. The motion-vector pass, DLSS and frame generation read
+// this copy later in the frame instead of the game's depth buffer: by then the game may already be
+// drawing something else into that buffer (seen in game: another pass's depth, drawn with twice the
+// viewport, half-way through being drawn when our pass read it).
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D depthTex;
+layout(set = 0, binding = 1, r32f) writeonly uniform image2D snapOut;
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 s = imageSize(snapOut);
+    if (p.x >= s.x || p.y >= s.y) return;
+    imageStore(snapOut, p, vec4(texelFetch(depthTex, p, 0).r));
+}

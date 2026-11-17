@@ -791,10 +791,11 @@ void CheckCapture(const fs::path& json, const Mat4& proj) {
     float personDx = PersonX(frame) - PersonX(frame - 1), bobDy = PersonBob(frame) - PersonBob(frame - 1);
     const float personZ = -kPersonZ - kPersonHalfW;  // view depth of its front face
     double sx = proj.m[0] * rw / 2.0, sy = proj.m[5] * rh / 2.0;
+    const bool depthR32 = j.find("\"depth_r32f\": true") != std::string::npos;  // the layer's depth copy
     std::vector<float> z(dep.size());
     for (size_t i = 0; i < dep.size(); ++i) {
         float d;
-        if (g.depthFmt == VK_FORMAT_D24_UNORM_S8_UINT) d = (float)(dep[i] & 0xFFFFFF) / 16777215.f;
+        if (g.depthFmt == VK_FORMAT_D24_UNORM_S8_UINT && !depthR32) d = (float)(dep[i] & 0xFFFFFF) / 16777215.f;
         else std::memcpy(&d, &dep[i], 4);
         float zn = d * 2.f - 1.f;
         z[i] = 2.f * kNear * kFar / (kFar + kNear - zn * (kFar - kNear));
@@ -915,7 +916,8 @@ int main(int argc, char** argv) {
                                    VK_IMAGE_ASPECT_DEPTH_BIT);
     bool contourDepthReady = false;  // moved out of its initial (undefined) layout
     Image easu = MakeImage(g.out.width, g.out.height, kPost, kTarget, VK_IMAGE_ASPECT_COLOR_BIT);
-    Image rcas = MakeImage(g.out.width, g.out.height, kPost, kTarget, VK_IMAGE_ASPECT_COLOR_BIT);
+    // TRANSFER_DST like the game's (usage 0x17): the layer copies the upscaled image into it (blit_copy)
+    Image rcas = MakeImage(g.out.width, g.out.height, kPost, kTarget | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
     // (the depth view isn't used by the app; TF3's own depth view has both aspects)
 
     const VkImageLayout RO = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;

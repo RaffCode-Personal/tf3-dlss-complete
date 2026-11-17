@@ -305,6 +305,8 @@ struct Config {
     int gpuCrashInfo = 0;       // GPU checkpoints + fault report in the log if the GPU crashes (off by default; needs a restart)
     int contourFix = 1;         // give the terrain contour lines an un-jittered depth (see ContourSync)
     int contourDebug = 0;       // 1 = save the game's contour depth next to ours (see ContourDebugCopies)
+    int depthSnapshot = 1;      // copy the scene depth before the tonemap pass and use that copy (DepthSnapshot)
+    int blitCopy = 1;           // copy the upscaled image into the game's FSR output instead of swapping the blit's input
 } g_cfg;
 
 std::filesystem::path g_cfgPath;
@@ -397,6 +399,8 @@ bool LoadConfig() {
         else if (k == "gpu_crash_info") c.gpuCrashInfo = iv;
         else if (k == "contour_fix") c.contourFix = iv;
         else if (k == "contour_debug") c.contourDebug = iv;
+        else if (k == "depth_snapshot") c.depthSnapshot = iv;
+        else if (k == "blit_copy") c.blitCopy = iv;
         else if (k == "frame_generation" || k == "fg_frames") {}  // read by version.dll (proxy/fg_host.cpp)
         else Log("[cfg] unknown setting '%s' ignored", k.c_str());
     }
@@ -404,12 +408,13 @@ bool LoadConfig() {
     Log("[cfg] loaded %s: enabled=%d upscaler=%s preset=%d motion_vectors=%d object_motion=%d jitter=%d (phases %d, "
         "sign %g,%g, fsr sign %g,%g) sharpness=%g fsr_sharpness=%g mip_bias=%s%g fsr_color=%s fsr_debug=%d overlay=%d debug_keys=%d "
         "dlss_dev=%d mv_scale=(%g,%g) reset_distance=%g mv_double=%d debug_view=%d cfg_live=%d log_every=%d perf=%d "
-        "perf_seconds=%g skip_game_fsr=%d gpu_crash_info=%d contour_fix=%d contour_debug=%d",
+        "perf_seconds=%g skip_game_fsr=%d gpu_crash_info=%d contour_fix=%d contour_debug=%d depth_snapshot=%d blit_copy=%d",
         g_cfgPath.string().c_str(), c.enabled, PrefName(c.upscaler), c.preset, c.motionVectors, c.objectMotion,
         c.jitter, c.jitterPhases, c.jitterSignX, c.jitterSignY, c.fsrJitterSignX, c.fsrJitterSignY, c.sharpness, c.fsrSharpness,
         c.mipBiasAuto ? "auto " : "", c.mipBias, c.fsrColorSrgb ? "srgb" : "linear", c.fsrDebug, c.overlay,
         c.debugKeys, c.dlssDev, c.mvScaleX, c.mvScaleY, c.resetDistance, c.mvDouble, c.debugView, c.cfgLive, c.logEvery,
-        c.perf, c.perfSeconds, c.skipGameFsr, c.gpuCrashInfo, c.contourFix, c.contourDebug);
+        c.perf, c.perfSeconds, c.skipGameFsr, c.gpuCrashInfo, c.contourFix, c.contourDebug, c.depthSnapshot,
+        c.blitCopy);
     return true;
 }
 
@@ -733,6 +738,7 @@ struct CmdState {
     VkImage rcasOut = VK_NULL_HANDLE;
     bool rcasInThisPass = false;
     bool dlssDone = false;
+    bool blitCopied = false;  // the upscaled image was copied into RCAS's output (blit_copy): no swap needed
     // motion vectors: the matrices for this frame are uploaded at submit into ring slot mvSlot
     bool mvPending = false;
     uint32_t mvSlot = 0;
@@ -1364,6 +1370,19 @@ struct Dlss {
     bool dbgSetUsed = false;
     bool dbgFailed = false;
     std::unordered_map<VkImage, VkImageView> depthViews;  // depth-aspect views we created
+    // Scene depth snapshot (DepthSnapshot, depth_snap.comp): taken right before the tonemap pass
+    VkRenderPass composeRp = VK_NULL_HANDLE;  // the tonemap pass's render pass, learned from its draws
+    VkImage snapImage = VK_NULL_HANDLE;       // R32F, render size
+    VkImageView snapView = VK_NULL_HANDLE;
+    uint32_t snapW = 0, snapH = 0;
+    VkImage snapSrc = VK_NULL_HANDLE;  // the game depth it was taken from ...
+    uint64_t snapFrame = UINT64_MAX;   // ... on this frame
+    VkDescriptorSetLayout snapSetLayout = VK_NULL_HANDLE;
+    VkPipelineLayout snapPipeLayout = VK_NULL_HANDLE;
+    VkPipeline snapPipeline = VK_NULL_HANDLE;
+    VkDescriptorPool snapPool = VK_NULL_HANDLE;
+    std::vector<std::pair<VkImageView, VkDescriptorSet>> snapSets;
+    bool snapSetUsed = false, snapFailed = false, snapLogged = false, snapUsedLogged = false;
     VkSampler sampler = VK_NULL_HANDLE;
     VkDescriptorPool pool = VK_NULL_HANDLE;
     std::unordered_map<VkDescriptorSetLayout, VkDescriptorSet> blitSets;  // our sets, keyed by layout
@@ -1553,6 +1572,7 @@ struct Capture {
     bool outPending = false;  // this frame's DLSS output still to copy (after Evaluate)
     uint32_t w = 0, h = 0;
     bool failed = false;
+    bool depthR32 = false;  // the depth file holds R32F floats (the depth copy), else D24 in the low 24 bits
     std::vector<CaptureFrame> pending;  // filled at submit, written after the GPU finishes
 } g_cap;
 
@@ -1853,6 +1873,9 @@ void InvalidateViewCaches(DeviceData* d) {
     g_dlss.tstSets.clear();
     RenewPool(d, g_dlss.contourSrcPool);
     g_dlss.contourSrcSets.clear();
+    RenewPool(d, g_dlss.snapPool);
+    g_dlss.snapSets.clear();
+    g_dlss.snapSetUsed = false;
     g_dlss.tstSetUsed = false;
 }
 
@@ -2432,16 +2455,24 @@ bool EnsureCaptureBuffers(DeviceData* d, uint32_t w, uint32_t h) {
 
 // Copy this frame's motion vectors, depth and colour into the readback buffers.
 // Called inside RecordUpscale after the MV pass, with depth and colour in SHADER_READ_ONLY.
-void RecordCaptureCopies(DeviceData* d, VkCommandBuffer cb, CmdState& cs, VkImageAspectFlags depthAspects) {
+void RecordCaptureCopies(DeviceData* d, VkCommandBuffer cb, CmdState& cs, VkImageAspectFlags depthAspects, bool snap) {
     const VkImageLayout RO = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, SRC = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     VkBufferCopy bc{0, 0, (VkDeviceSize)g_cap.w * g_cap.h * 4};
     d->CmdCopyBuffer(cb, g_dlss.mvBuffer, g_cap.mv, 1, &bc);
     VkBufferImageCopy ic{};
     ic.imageExtent = {g_cap.w, g_cap.h, 1};
-    Barrier(d, cb, cs.depthImage, depthAspects, RO, SRC);
-    ic.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
-    d->CmdCopyImageToBuffer(cb, cs.depthImage, SRC, g_cap.depth, 1, &ic);
-    Barrier(d, cb, cs.depthImage, depthAspects, SRC, RO);
+    if (snap) {  // the copy the layer's passes read (R32F)
+        Barrier(d, cb, g_dlss.snapImage, VK_IMAGE_ASPECT_COLOR_BIT, RO, SRC);
+        ic.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        d->CmdCopyImageToBuffer(cb, g_dlss.snapImage, SRC, g_cap.depth, 1, &ic);
+        Barrier(d, cb, g_dlss.snapImage, VK_IMAGE_ASPECT_COLOR_BIT, SRC, RO);
+    } else {
+        Barrier(d, cb, cs.depthImage, depthAspects, RO, SRC);
+        ic.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
+        d->CmdCopyImageToBuffer(cb, cs.depthImage, SRC, g_cap.depth, 1, &ic);
+        Barrier(d, cb, cs.depthImage, depthAspects, SRC, RO);
+    }
+    g_cap.depthR32 = snap;
     Barrier(d, cb, cs.colorImage, VK_IMAGE_ASPECT_COLOR_BIT, RO, SRC);
     ic.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     d->CmdCopyImageToBuffer(cb, cs.colorImage, SRC, g_cap.color, 1, &ic);
@@ -2483,7 +2514,7 @@ void WriteCapture(const CaptureFrame& f) {
     };
     dump(g_cap.mvPtr, ".mv.bin", g_cap.w, g_cap.h);              // camera motion: packed half2, render pixels
     dump(g_cap.mvFinalPtr, ".mvfinal.bin", g_cap.w, g_cap.h);    // what DLSS gets (camera + objects)
-    dump(g_cap.depthPtr, ".depth.bin", g_cap.w, g_cap.h);        // D24 in the low 24 bits
+    dump(g_cap.depthPtr, ".depth.bin", g_cap.w, g_cap.h);        // D24 in the low 24 bits, or R32F (depth_r32f)
     dump(g_cap.colorPtr, ".color.bin", g_cap.w, g_cap.h);        // DLSS input colour, R11G11B10 float
     if (g_cap.outPtr) dump(g_cap.outPtr, ".out.bin", g_cap.outW, g_cap.outH);  // DLSS output, RGBA8
     std::ofstream j(dir / (std::string(base) + ".json"));
@@ -2501,6 +2532,7 @@ void WriteCapture(const CaptureFrame& f) {
       << ",\n  \"file_step\": 2,\n  \"out_file_w\": " << g_cap.outW / 2 << ",\n  \"out_file_h\": " << g_cap.outH / 2
       << ",\n  \"jitter_px\": " << arr(f.ubo.jitterPx, 2)
       << ",\n  \"mv_enabled\": " << f.ubo.sizeAndScale[2]
+      << ",\n  \"depth_r32f\": " << (g_cap.depthR32 ? "true" : "false")
       << ",\n  \"cur_inv_view_proj_jittered\": " << arr(f.ubo.curInvViewProj, 16)
       << ",\n  \"cur_inv_is_reprojection\": " << (f.ubo.sizeAndScale[3] == 1.f ? "true" : "false")
       << ",\n  \"prev_view_proj\": " << arr(f.ubo.prevViewProj, 16) << ",\n  \"cur_view_proj\": " << arr(f.curPV, 16)
@@ -4569,6 +4601,7 @@ void RestoreGameState(DeviceData* d, VkCommandBuffer cb, CmdState& cs) {
 
 // Record the upscaler (DLSS or FSR) into the game's command buffer, outside any render pass.
 // Caller holds g_t.
+bool CopyIntoGameOutput(DeviceData* d, VkCommandBuffer cb, CmdState& cs);
 void RecordUpscale(DeviceData* d, VkCommandBuffer cb, CmdState& cs) {
     if (!g_dlss.enabled || cs.dlssDone) return;
     Backend backend = ChooseBackend();
@@ -4586,8 +4619,22 @@ void RecordUpscale(DeviceData* d, VkCommandBuffer cb, CmdState& cs) {
         if (verbose) Log("[dlss] depth image lacks SAMPLED usage; skipping");
         return;
     }
+    // This frame's copy of the scene depth (DepthSnapshot), else the game's depth buffer as it is now.
+    const bool snap = g_cfg.depthSnapshot && g_dlss.snapView && g_dlss.snapSrc == cs.depthImage &&
+                      g_dlss.snapFrame != UINT64_MAX && g_dlss.snapFrame + 1 >= g_frame && g_dlss.snapW == ci.w &&
+                      g_dlss.snapH == ci.h;
+    if (g_cfg.depthSnapshot && !snap && verbose)
+        Log("[depth] frame %llu: no depth copy this frame (copy of %s on frame %lld); reading the game's depth",
+            (unsigned long long)g_frame, H(g_dlss.snapSrc).c_str(),
+            g_dlss.snapFrame == UINT64_MAX ? -1LL : (long long)g_dlss.snapFrame);
+    if (snap && !g_dlss.snapUsedLogged) {
+        g_dlss.snapUsedLogged = true;
+        Log("[depth] frame %llu: motion vectors and DLSS use the depth copy", (unsigned long long)g_frame);
+    }
     VkImageLayout colorLayout = CurrentLayout(cs, cs.colorImage);
-    VkImageLayout depthLayout = CurrentLayout(cs, cs.depthImage);
+    // with the copy, the game's depth isn't touched here: treat it as already read-only
+    VkImageLayout depthLayout =
+        snap ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : CurrentLayout(cs, cs.depthImage);
     if (colorLayout == VK_IMAGE_LAYOUT_MAX_ENUM || depthLayout == VK_IMAGE_LAYOUT_MAX_ENUM) {
         if (verbose) Log("[dlss] frame %llu: unknown input layout (color %d, depth %d); skipping",
                          (unsigned long long)g_frame, (int)colorLayout, (int)depthLayout);
@@ -4599,7 +4646,7 @@ void RecordUpscale(DeviceData* d, VkCommandBuffer cb, CmdState& cs) {
         if (!g_dlss.mvReady && verbose) Log("[fsr] the motion-vector pass isn't available; FSR needs it");
         return;
     }
-    VkImageView depthView = DepthView(d, cs.depthImage);
+    VkImageView depthView = snap ? g_dlss.snapView : DepthView(d, cs.depthImage);
     if (!depthView) return;
 
     VkImageAspectFlags depthAspects =
@@ -4662,12 +4709,12 @@ void RecordUpscale(DeviceData* d, VkCommandBuffer cb, CmdState& cs) {
         g_dlss.mvSetUsed = true;
         cs.mvSlot = slot;
         cs.mvPending = true;
-        if (g_cap.requested > 0 && !((ci.usage & di.usage) & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) {
+        if (g_cap.requested > 0 && !((ci.usage & (snap ? ~0u : di.usage)) & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) {
             Log("[record] the game's colour/depth images can't be copied (set debug_keys=1 and restart the game)");
             g_cap.requested = 0;
         }
         if (g_cap.requested > 0 && EnsureCaptureBuffers(d, ci.w, ci.h)) {
-            RecordCaptureCopies(d, cb, cs, depthAspects);
+            RecordCaptureCopies(d, cb, cs, depthAspects, snap);
             --g_cap.requested;
         }
     } else if (backend == Backend::Fsr) {  // FSR needs the depth copy from the motion pass
@@ -4702,7 +4749,10 @@ void RecordUpscale(DeviceData* d, VkCommandBuffer cb, CmdState& cs) {
         NVSDK_NGX_Resource_VK color = NVSDK_NGX_Create_ImageView_Resource_VK(cs.colorView, cs.colorImage, colorRange,
                                                                               ci.fmt, ci.w, ci.h, false);
         NVSDK_NGX_Resource_VK depth =
-            NVSDK_NGX_Create_ImageView_Resource_VK(depthView, cs.depthImage, depthRange, di.fmt, di.w, di.h, false);
+            snap ? NVSDK_NGX_Create_ImageView_Resource_VK(g_dlss.snapView, g_dlss.snapImage, colorRange,
+                                                          VK_FORMAT_R32_SFLOAT, g_dlss.snapW, g_dlss.snapH, false)
+                 : NVSDK_NGX_Create_ImageView_Resource_VK(depthView, cs.depthImage, depthRange, di.fmt, di.w, di.h,
+                                                          false);
         NVSDK_NGX_Resource_VK mv = NVSDK_NGX_Create_ImageView_Resource_VK(g_dlss.mvView, g_dlss.mvImage, colorRange,
                                                                            VK_FORMAT_R16G16_SFLOAT, ci.w, ci.h, false);
         NVSDK_NGX_Resource_VK out = NVSDK_NGX_Create_ImageView_Resource_VK(
@@ -4748,6 +4798,10 @@ void RecordUpscale(DeviceData* d, VkCommandBuffer cb, CmdState& cs) {
     // back to the game's layouts; our output becomes sampleable for the blit
     Barrier(d, cb, g_dlss.outImage, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, RO);
     g_dlss.outLayout = RO;
+    if (ok && g_cfg.blitCopy && CopyIntoGameOutput(d, cb, cs)) {
+        cs.blitCopied = true;
+        g_lastSwapFrame = g_frame;  // the game shows the upscaled image ("swapped")
+    }
     if (depthLayout != RO) Barrier(d, cb, cs.depthImage, depthAspects, RO, depthLayout);
     if (colorLayout != RO) Barrier(d, cb, cs.colorImage, VK_IMAGE_ASPECT_COLOR_BIT, RO, colorLayout);
     GpuMark(d, cb, kGmEnd);
@@ -4786,6 +4840,48 @@ void RecordUpscale(DeviceData* d, VkCommandBuffer cb, CmdState& cs) {
             FormatName(ci.fmt) ? FormatName(ci.fmt) : "?", (int)colorLayout, (int)depthLayout,
             cs.mvPending ? (g_cfg.motionVectors ? (g_cfg.objectMotion ? "camera + objects" : "camera") : "off by cfg")
                          : "zero");
+}
+
+// blit_copy=1: copy the upscaled image into the image the game's FSR 1 wrote (RCAS's output), so the
+// game's blit - and anything else that reads that image, such as the pause menu's background - samples
+// the upscaled picture through its own descriptor set. Replaces swapping the blit's input set for one of
+// ours (BlitSet), which the GPU crash reports placed at the moment of a crash on opening the menu (Esc).
+// Same format and size only (R8G8B8A8, the output size); otherwise the swap is used. Caller holds g_t;
+// outImage is in SHADER_READ_ONLY_OPTIMAL.
+bool CopyIntoGameOutput(DeviceData* d, VkCommandBuffer cb, CmdState& cs) {
+    static bool loggedNo = false, loggedYes = false;
+    if (!cs.rcasOut) return false;
+    auto it = g_images.find(cs.rcasOut);
+    if (it == g_images.end()) return false;
+    const ImageInfo& ri = it->second;
+    VkImageLayout l = CurrentLayout(cs, cs.rcasOut);
+    if (ri.fmt != VK_FORMAT_R8G8B8A8_UNORM || ri.w != g_dlss.outW || ri.h != g_dlss.outH ||
+        !(ri.usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) || l == VK_IMAGE_LAYOUT_MAX_ENUM) {
+        if (!loggedNo) {
+            loggedNo = true;
+            Log("[blit] can't copy into the game's FSR output %s (%ux%u format %d usage 0x%x layout %d); swapping the "
+                "blit's input instead", H(cs.rcasOut).c_str(), ri.w, ri.h, (int)ri.fmt, (unsigned)ri.usage, (int)l);
+        }
+        return false;
+    }
+    const VkImageLayout RO = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, SRC = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                        DST = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    Barrier(d, cb, g_dlss.outImage, VK_IMAGE_ASPECT_COLOR_BIT, RO, SRC);
+    Barrier(d, cb, cs.rcasOut, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, DST);  // contents replaced
+    VkImageCopy c{};
+    c.srcSubresource = c.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    c.extent = {g_dlss.outW, g_dlss.outH, 1};
+    d->CmdCopyImage(cb, g_dlss.outImage, SRC, cs.rcasOut, DST, 1, &c);
+    VkImageLayout back = l == VK_IMAGE_LAYOUT_UNDEFINED ? RO : l;
+    Barrier(d, cb, cs.rcasOut, VK_IMAGE_ASPECT_COLOR_BIT, DST, back);
+    if (back != l) SetLayout(cs, cs.rcasOut, back);
+    Barrier(d, cb, g_dlss.outImage, VK_IMAGE_ASPECT_COLOR_BIT, SRC, RO);
+    if (!loggedYes) {
+        loggedYes = true;
+        Log("[blit] frame %llu: copying the upscaled image into the game's FSR output %s (layout %d); the game's "
+            "blit is left as it is", (unsigned long long)g_frame, H(cs.rcasOut).c_str(), (int)l);
+    }
+    return true;
 }
 
 // Our copy of the blit's descriptor set, with binding `binding` pointing at the DLSS output.
@@ -5301,6 +5397,10 @@ SwapPlan OnDraw(DeviceData* d, CmdState& cs) {
                 auto it = g_images.find(img);
                 if (it != g_images.end() && IsDepthFormat(it->second.fmt)) cs.depthImage = img;
             }
+            if (g_dlss.composeRp != cs.rp) {  // DepthSnapshot copies the depth before this pass from now on
+                g_dlss.composeRp = cs.rp;
+                Log("[depth] tonemap pass: render pass %s, depth %s", H(cs.rp).c_str(), H(cs.depthImage).c_str());
+            }
             return plan;
         case Kind::FsrEasu: {  // EASU's set 0 binding 0 is the post-tonemap colour = DLSS input
             if (!cs.sets.empty()) {
@@ -5339,7 +5439,7 @@ SwapPlan OnDraw(DeviceData* d, CmdState& cs) {
         Log("[blit] frame %llu: pipeline %s samples RCAS output via set %d binding %d (dlss %s)",
             (unsigned long long)g_frame, H(cs.pipeline).c_str(), si, binding, cs.dlssDone ? "ready" : "not run");
     }
-    if (!cs.dlssDone) return plan;
+    if (!cs.dlssDone || cs.blitCopied) return plan;
     VkDescriptorSet ours = BlitSet(d, cs.sets[si].set, (uint32_t)binding);
     if (!ours || !cs.sets[si].layout) return plan;
     plan.set = ours;
@@ -6904,6 +7004,136 @@ static VKAPI_ATTR void VKAPI_CALL tf3_CmdPipelineBarrier(VkCommandBuffer cb, VkP
     GetDevice(Key(cb))->CmdPipelineBarrier(cb, src, dst, dep, memCount, mem, bufCount, buf, imgCount, img);
 }
 
+// ---- Scene depth snapshot (depth_snapshot=1) ------------------------------------------------------
+// The layer's passes run after the game's FSR 1 passes, late in the frame. By then the game's depth
+// buffer can no longer be trusted: in game it was being drawn over by another pass (twice the viewport,
+// half-way done when our motion pass read it), so motion vectors came from the wrong depth over most of
+// the screen and surfaces "floated". So right before the tonemap pass begins - the pass whose framebuffer
+// holds the scene depth (see OnDraw, Kind::Compose) - copy that depth into an image of ours. The motion
+// passes, DLSS and frame generation read the copy; the game's depth isn't touched late in the frame.
+const uint32_t kSnapSpirv[] = {
+#include "depth_snap.spv.inc"
+};
+
+static bool EnsureDepthSnapshot(DeviceData* d, uint32_t w, uint32_t h) {
+    if (g_dlss.snapFailed) return false;
+    if (!g_dlss.snapPipeline) {
+        g_dlss.snapFailed = true;  // cleared on success
+        VkDescriptorSetLayoutBinding b[2] = {};
+        b[0] = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        b[1] = {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        li.bindingCount = 2;
+        li.pBindings = b;
+        if (d->CreateDescriptorSetLayout(d->device, &li, nullptr, &g_dlss.snapSetLayout) != VK_SUCCESS) return false;
+        VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        pli.setLayoutCount = 1;
+        pli.pSetLayouts = &g_dlss.snapSetLayout;
+        if (d->CreatePipelineLayout(d->device, &pli, nullptr, &g_dlss.snapPipeLayout) != VK_SUCCESS) return false;
+        VkShaderModuleCreateInfo si{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        si.codeSize = sizeof kSnapSpirv;
+        si.pCode = kSnapSpirv;
+        VkShaderModule mod;
+        if (d->CreateShaderModule(d->device, &si, nullptr, &mod) != VK_SUCCESS) return false;
+        VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        ci.stage.module = mod;
+        ci.stage.pName = "main";
+        ci.layout = g_dlss.snapPipeLayout;
+        VkResult r = d->CreateComputePipelines(d->device, VK_NULL_HANDLE, 1, &ci, nullptr, &g_dlss.snapPipeline);
+        d->DestroyShaderModule(d->device, mod, nullptr);
+        if (r != VK_SUCCESS) return false;
+        VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8},
+                                        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 8}};
+        VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        pi.maxSets = 8;
+        pi.poolSizeCount = 2;
+        pi.pPoolSizes = sizes;
+        if (CreatePool(d, &pi, &g_dlss.snapPool) != VK_SUCCESS) return false;
+        g_dlss.snapFailed = false;
+    }
+    if (!g_dlss.snapImage || g_dlss.snapW != w || g_dlss.snapH != h) {
+        if (g_dlss.snapImage) {  // size changed: the old one may still be read by frames in flight
+            VkImage oi = g_dlss.snapImage;
+            VkImageView ov = g_dlss.snapView;
+            Retire([oi, ov](DeviceData* dd) {
+                dd->DestroyImageView(dd->device, ov, nullptr);
+                dd->DestroyImage(dd->device, oi, nullptr);
+            });
+            g_dlss.snapImage = VK_NULL_HANDLE;
+            g_dlss.snapView = VK_NULL_HANDLE;
+            RenewPool(d, g_dlss.snapPool);  // the sets point at the old image
+            g_dlss.snapSets.clear();
+            g_dlss.snapSetUsed = false;
+        }
+        if (!CreateOwnImage(d, w, h, VK_FORMAT_R32_SFLOAT,
+                            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                            &g_dlss.snapImage, &g_dlss.snapView)) {
+            g_dlss.snapFailed = true;
+            g_dlss.snapImage = VK_NULL_HANDLE;
+            g_dlss.snapView = VK_NULL_HANDLE;
+            Log("[depth] couldn't create the %ux%u depth copy; reading the game's depth late instead", w, h);
+            return false;
+        }
+        g_dlss.snapW = w;
+        g_dlss.snapH = h;
+    }
+    return true;
+}
+
+// Before the game begins a render pass: if it is the tonemap pass, copy its depth. Caller holds g_t.
+static void DepthSnapshot(DeviceData* d, VkCommandBuffer cb, CmdState& cs, const VkRenderPassBeginInfo* p) {
+    if (!g_cfg.depthSnapshot || !g_dlss.enabled || !g_dlss.composeRp || p->renderPass != g_dlss.composeRp ||
+        !g_dlss.pointSampler)
+        return;
+    VkImage depth = VK_NULL_HANDLE;
+    for (VkImage img : FbImages(p->framebuffer)) {
+        auto it = g_images.find(img);
+        if (it != g_images.end() && IsDepthFormat(it->second.fmt)) depth = img;
+    }
+    if (!depth) return;
+    const ImageInfo& di = g_images[depth];
+    if (!(di.usage & VK_IMAGE_USAGE_SAMPLED_BIT)) return;
+    VkImageLayout layout = CurrentLayout(cs, depth);
+    if (layout == VK_IMAGE_LAYOUT_MAX_ENUM || layout == VK_IMAGE_LAYOUT_UNDEFINED) return;
+    if (!EnsureDepthSnapshot(d, di.w, di.h)) return;
+    VkImageView view = DepthView(d, depth);
+    if (!view) return;
+    bool isNew = false;
+    VkDescriptorSet set = CachedSetRaw(d, g_dlss.snapSets, view, g_dlss.snapPool, g_dlss.snapSetLayout,
+                                       g_dlss.snapSetUsed, isNew);
+    if (!set) return;
+    if (isNew) {
+        VkDescriptorImageInfo src{g_dlss.pointSampler, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkDescriptorImageInfo dst{VK_NULL_HANDLE, g_dlss.snapView, VK_IMAGE_LAYOUT_GENERAL};
+        VkWriteDescriptorSet w[2] = {};
+        w[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                &src, nullptr, nullptr};
+        w[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &dst,
+                nullptr, nullptr};
+        d->UpdateDescriptorSets(d->device, 2, w, 0, nullptr);
+    }
+    const VkImageLayout RO = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    VkImageAspectFlags aspects = VK_IMAGE_ASPECT_DEPTH_BIT | (HasStencil(di.fmt) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
+    if (layout != RO) Barrier(d, cb, depth, aspects, layout, RO);
+    // last frame's readers of the copy (motion pass, DLSS, frame generation) are done: Barrier waits for all
+    Barrier(d, cb, g_dlss.snapImage, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+    d->CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_dlss.snapPipeline);
+    d->CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_dlss.snapPipeLayout, 0, 1, &set, 0, nullptr);
+    d->CmdDispatch(cb, (di.w + 7) / 8, (di.h + 7) / 8, 1);
+    Barrier(d, cb, g_dlss.snapImage, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, RO);
+    if (layout != RO) Barrier(d, cb, depth, aspects, RO, layout);
+    g_dlss.snapSetUsed = true;
+    g_dlss.snapSrc = depth;
+    g_dlss.snapFrame = g_frame;
+    if (!g_dlss.snapLogged) {
+        g_dlss.snapLogged = true;
+        Log("[depth] frame %llu: copying the scene depth (%s, %ux%u) before the tonemap pass; the layer's passes "
+            "read the copy", (unsigned long long)g_frame, H(depth).c_str(), di.w, di.h);
+    }
+}
+
 static void BeginRp(VkCommandBuffer cb, const VkRenderPassBeginInfo* p) {
     PerfScope ps(kPerfPass);
     TLock lk(g_t);
@@ -6929,6 +7159,10 @@ static void BeginRp(VkCommandBuffer cb, const VkRenderPassBeginInfo* p) {
 static VKAPI_ATTR void VKAPI_CALL tf3_CmdBeginRenderPass(VkCommandBuffer cb, const VkRenderPassBeginInfo* p,
                                                          VkSubpassContents c) {
     BeginRp(cb, p);
+    {
+        TLock lk(g_t);
+        DepthSnapshot(GetDevice(Key(cb)), cb, CmdFor(cb), p);
+    }
     DeviceData* d = GetDevice(Key(cb));
     d->CmdBeginRenderPass(cb, p, c);
     ContourSync(d, cb, CmdFor(cb));  // the scene pass started, or ended for another pass
@@ -6936,6 +7170,10 @@ static VKAPI_ATTR void VKAPI_CALL tf3_CmdBeginRenderPass(VkCommandBuffer cb, con
 static VKAPI_ATTR void VKAPI_CALL tf3_CmdBeginRenderPass2(VkCommandBuffer cb, const VkRenderPassBeginInfo* p,
                                                           const VkSubpassBeginInfo* s) {
     BeginRp(cb, p);
+    {
+        TLock lk(g_t);
+        DepthSnapshot(GetDevice(Key(cb)), cb, CmdFor(cb), p);
+    }
     DeviceData* d = GetDevice(Key(cb));
     d->CmdBeginRenderPass2(cb, p, s);
     ContourSync(d, cb, CmdFor(cb));  // the scene pass started, or ended for another pass
@@ -6943,6 +7181,10 @@ static VKAPI_ATTR void VKAPI_CALL tf3_CmdBeginRenderPass2(VkCommandBuffer cb, co
 static VKAPI_ATTR void VKAPI_CALL tf3_CmdBeginRenderPass2KHR(VkCommandBuffer cb, const VkRenderPassBeginInfo* p,
                                                              const VkSubpassBeginInfo* s) {
     BeginRp(cb, p);
+    {
+        TLock lk(g_t);
+        DepthSnapshot(GetDevice(Key(cb)), cb, CmdFor(cb), p);
+    }
     DeviceData* d = GetDevice(Key(cb));
     d->CmdBeginRenderPass2KHR(cb, p, s);
     ContourSync(d, cb, CmdFor(cb));  // the scene pass started, or ended for another pass
