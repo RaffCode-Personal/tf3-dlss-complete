@@ -174,7 +174,7 @@ inline int FindFar(const float* t, std::vector<PrevInst>& prev, MeshGrids& g) {
         g.coarseBuilt = true;
     }
     float d1 = 1e30f, d2nd = 1e30f;
-    int far = -1;
+    int farIdx = -1;
     const float max2 = kObjMaxSearch * kObjMaxSearch;
     auto visit = [&](uint32_t k) {
         const PrevInst& p = prev[k];
@@ -182,12 +182,12 @@ inline int FindFar(const float* t, std::vector<PrevInst>& prev, MeshGrids& g) {
         float ox = t[0] - p.m[12], oy = t[1] - p.m[13], oz = t[2] - p.m[14];
         float d = ox * ox + oy * oy + oz * oz;
         if (d > max2) return;
-        if (d < d1) d2nd = d1, d1 = d, far = (int)k;
+        if (d < d1) d2nd = d1, d1 = d, farIdx = (int)k;
         else if (d < d2nd) d2nd = d;
     };
     if (prev.size() >= kGridMin) g.coarse.ForNear(t, visit);
     else for (uint32_t k = 0; k < (uint32_t)prev.size(); ++k) visit(k);
-    return far >= 0 && d1 * 4.f < d2nd ? far : -1;  // squared: less than half as far as the next copy
+    return farIdx >= 0 && d1 * 4.f < d2nd ? farIdx : -1;  // squared: less than half as far as the next copy
 }
 
 // Matches every instance of one mesh (translations at cur[i*3]) against last frame's copies.

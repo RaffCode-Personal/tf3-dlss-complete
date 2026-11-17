@@ -18,6 +18,7 @@
 // Settings (TF3-DLSS\tf3_dlss.cfg): frame_generation=1 to enable (needs a restart),
 // fg_frames=1..3 frames generated per rendered frame (2 and 3 need an RTX 50 series card),
 // Ctrl+Shift+F toggles it in game. Streamline's files live in TF3-DLSS\bin\streamline\.
+#define NOMINMAX
 #include <windows.h>
 #include <share.h>
 
