@@ -36,7 +36,7 @@ function(compile_shaders OUT_VAR DIR)
 endfunction()
 
 compile_shaders(FAKE_SHADERS "${CMAKE_CURRENT_SOURCE_DIR}/shaders"
-  scene.vert scene.frag fullscreen.vert tonemap.frag easu.frag rcas.frag blit.frag ui.frag)
+  scene.vert person.vert scene.frag fullscreen.vert tonemap.frag easu.frag rcas.frag blit.frag ui.frag)
 add_executable(fake_tf3 fake_tf3.cpp ${FAKE_SHADERS})
 target_include_directories(fake_tf3 PRIVATE "${GEN_DIR}")
 find_package(Threads REQUIRED)
@@ -50,7 +50,7 @@ if(NOT WIN32)
   set(DLSS_SDK "$ENV{HOME}/DLSS" CACHE PATH "NVIDIA DLSS SDK folder (only its headers are used here)")
   set(LAYER_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../layer")
   compile_shaders(LAYER_SHADERS "${LAYER_DIR}/shaders"
-    camera_mv.comp mv_debug.comp sharpen.comp overlay.comp test_upscale.comp object_mv.vert object_mv.frag)
+    camera_mv.comp mv_debug.comp sharpen.comp overlay.comp test_upscale.comp object_mv.vert object_mv.frag skin_mv.vert)
   add_library(VkLayer_tf3_dlss SHARED "${LAYER_DIR}/src/layer.cpp" ngx_stub.cpp ${LAYER_SHADERS})
   target_include_directories(VkLayer_tf3_dlss PRIVATE "${DLSS_SDK}/include" "${GEN_DIR}"
                              "${LAYER_DIR}/../third_party/ffx-api/include")

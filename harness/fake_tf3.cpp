@@ -62,6 +62,9 @@ const uint32_t kSceneVert[] = {
 const uint32_t kSceneFrag[] = {
 #include "scene_frag.spv.inc"
 };
+const uint32_t kPersonVert[] = {
+#include "person_vert.spv.inc"
+};
 const uint32_t kFullscreenVert[] = {
 #include "fullscreen_vert.spv.inc"
 };
@@ -107,6 +110,12 @@ float CubeX(uint32_t f) {  // slides back and forth between -5 and 5, turning at
     float t = std::fmod(kCubeSpeed * (float)f, 20.f);
     return t < 10.f ? -5.f + t : 15.f - t;
 }
+// An animated (skinned) "person" left of the cube: two stacked boxes, each on its own joint. The whole
+// person sways sideways; the upper joint also bobs up and down, so its half moves differently.
+constexpr float kPersonX = -6.f, kPersonY = -4.5f, kPersonZ = -13.8f;  // front face at view depth 13
+constexpr float kPersonHalfW = 0.8f, kPersonHalfH = 1.2f;
+float PersonX(uint32_t f) { return kPersonX + 0.8f * std::sin(0.05f * (float)f); }
+float PersonBob(uint32_t f) { return 0.3f * std::sin(0.09f * (float)f); }
 const char* kCaptureFrames = "60,140,220";  // still, panning right, panning up
 
 // ---------------------------------------------------------------------------------------------
@@ -602,6 +611,7 @@ struct PipeDesc {
     VkPipelineLayout layout;
     VkRenderPass rp;
     bool scene = false;  // vertex input + depth test
+    bool skinned = false;  // with scene: the person's vertex input (position + influences, interleaved)
 };
 VkPipeline MakePipeline(const PipeDesc& p) {
     VkShaderModule vs = Shader(p.vs, p.vsBytes), fs = Shader(p.fs, p.fsBytes);
@@ -615,7 +625,15 @@ VkPipeline MakePipeline(const PipeDesc& p) {
                                                {3, 1, VK_FORMAT_R32G32B32A32_SFLOAT, 32},
                                                {4, 1, VK_FORMAT_R32G32B32A32_SFLOAT, 48}};
     VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
-    if (p.scene) {
+    VkVertexInputBindingDescription svb{0, 28, VK_VERTEX_INPUT_RATE_VERTEX};
+    VkVertexInputAttributeDescription sva[2] = {{0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0},
+                                                {5, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 12}};
+    if (p.scene && p.skinned) {
+        vi.vertexBindingDescriptionCount = 1;
+        vi.pVertexBindingDescriptions = &svb;
+        vi.vertexAttributeDescriptionCount = 2;
+        vi.pVertexAttributeDescriptions = sva;
+    } else if (p.scene) {
         vi.vertexBindingDescriptionCount = 2;
         vi.pVertexBindingDescriptions = vb;
         vi.vertexAttributeDescriptionCount = 5;
@@ -770,6 +788,8 @@ void CheckCapture(const fs::path& json, const Mat4& proj) {
     }
     float camDx = CamX(frame) - CamX(frame - 1), camDy = CamY(frame) - CamY(frame - 1);
     float cubeDx = CubeX(frame) - CubeX(frame - 1);
+    float personDx = PersonX(frame) - PersonX(frame - 1), bobDy = PersonBob(frame) - PersonBob(frame - 1);
+    const float personZ = -kPersonZ - kPersonHalfW;  // view depth of its front face
     double sx = proj.m[0] * rw / 2.0, sy = proj.m[5] * rh / 2.0;
     std::vector<float> z(dep.size());
     for (size_t i = 0; i < dep.size(); ++i) {
@@ -781,7 +801,8 @@ void CheckCapture(const fs::path& json, const Mat4& proj) {
     }
     // Inside a surface only: all four neighbours (2 render pixels away) at the same depth.
     size_t wall = 0, cube = 0, parked = 0, bad = 0, badCam = 0;
-    double worst = 0, worstCam = 0;
+    size_t lower = 0, upper = 0, badPerson = 0;
+    double worst = 0, worstCam = 0, worstPerson = 0;
     float cubeLimit = (float)(-kWallZ - kCubeZ) / 2 + 0.5f;  // between the cube front (11) and the wall (20)
     for (uint32_t y = 1; y + 1 < h; ++y)
         for (uint32_t x = 1; x + 1 < w; ++x) {
@@ -790,18 +811,32 @@ void CheckCapture(const fs::path& json, const Mat4& proj) {
             if (std::fabs(z[i - 1] - zc) > zc * 1e-4f || std::fabs(z[i + 1] - zc) > zc * 1e-4f ||
                 std::fabs(z[i - w] - zc) > zc * 1e-4f || std::fabs(z[i + w] - zc) > zc * 1e-4f)
                 continue;
-            bool isCube = zc < cubeLimit;
-            if (!isCube && std::fabs(zc + kWallZ) > 0.01f) continue;  // background (nothing drawn)
-            // the parked cube: above the moving one (world y from the pixel row and its depth)
             double ndcY = 1.0 - 2.0 * (y + 0.5) / h;
-            bool isParked = isCube && ndcY * zc / proj.m[5] + CamY(frame) > 2.0;
-            (isParked ? parked : isCube ? cube : wall)++;
-            double camX = sx * camDx / zc, camY = -sy * camDy / zc;
-            double fullX = sx * (camDx - (isCube && !isParked ? cubeDx : 0.f)) / zc;
             auto err = [](uint32_t packed, double ex, double ey) {
                 double gx = HalfToFloat((uint16_t)(packed & 0xFFFF)), gy = HalfToFloat((uint16_t)(packed >> 16));
                 return std::max(std::fabs(gx - ex), std::fabs(gy - ey));
             };
+            if (std::fabs(zc - personZ) < 0.02f) {  // the person's front face: which half, by world y
+                double wy = ndcY * zc / proj.m[5] + CamY(frame);
+                if (std::fabs(wy - kPersonY) < 0.4) continue;  // where the halves meet (the upper one bobs)
+                bool up = wy > kPersonY;
+                (up ? upper : lower)++;
+                double ex = sx * (camDx - personDx) / zc, ey = -sy * (camDy - (up ? bobDy : 0.f)) / zc;
+                double camX = sx * camDx / zc, camY = -sy * camDy / zc;
+                double e = err(mvf[i], ex, ey), ec = err(mv[i], camX, camY), tol = 0.02 + 0.002 * std::fabs(ex);
+                worstPerson = std::max(worstPerson, e);
+                worstCam = std::max(worstCam, ec);
+                if (e > tol) ++badPerson;
+                if (ec > tol) ++badCam;
+                continue;
+            }
+            bool isCube = zc < cubeLimit;
+            if (!isCube && std::fabs(zc + kWallZ) > 0.01f) continue;  // background (nothing drawn)
+            // the parked cube: above the moving one (world y from the pixel row and its depth)
+            bool isParked = isCube && ndcY * zc / proj.m[5] + CamY(frame) > 2.0;
+            (isParked ? parked : isCube ? cube : wall)++;
+            double camX = sx * camDx / zc, camY = -sy * camDy / zc;
+            double fullX = sx * (camDx - (isCube && !isParked ? cubeDx : 0.f)) / zc;
             double tol = 0.02 + 0.002 * std::fabs(fullX);
             double e = err(mvf[i], fullX, camY), ec = err(mv[i], camX, camY);
             worst = std::max(worst, e);
@@ -811,7 +846,16 @@ void CheckCapture(const fs::path& json, const Mat4& proj) {
         }
     size_t total = wall + cube + parked;
     bool enough = wall > (size_t)w * h / 4 && cube > 200 && parked > 200;
-    bool ok = enough && bad <= total / 200 && badCam <= total / 200;
+    bool ok = enough && bad <= total / 200 && badCam <= (total + lower + upper) / 200;
+    {   // the animated person: its own check, so a skinning mistake can't hide in the wall's numbers
+        bool pEnough = lower > 200 && upper > 200;
+        AddCheck("animated model motion vectors, frame " + std::to_string(frame),
+                 pEnough && badPerson <= (lower + upper) / 200,
+                 "moved %.3f sideways, upper half bobbed %.3f; %zu lower + %zu upper pixels checked; off by more than "
+                 "0.02 px: %zu (worst %.3f px)%s",
+                 personDx, bobDy, lower, upper, badPerson, worstPerson,
+                 pEnough ? "" : "; too few pixels of the person were found");
+    }
     AddCheck(name, ok,
              "camera moved (%.3f, %.3f), cube %.3f per frame; %zu wall + %zu cube + %zu parked cube pixels checked; "
              "off by more than 0.02 px: %zu with objects (worst %.3f px), %zu camera only (worst %.3f px)%s",
@@ -900,16 +944,19 @@ int main(int argc, char** argv) {
         SetLayout({bind(0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_SHADER_STAGE_FRAGMENT_BIT)});
     VkDescriptorSetLayout dslFsr = SetLayout({bind(0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_SHADER_STAGE_FRAGMENT_BIT),
                                               bind(1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_SHADER_STAGE_FRAGMENT_BIT)});
+    VkDescriptorSetLayout dslEmpty = SetLayout({}),
+                          dslSkin = SetLayout({bind(11, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_SHADER_STAGE_VERTEX_BIT)});
+    VkPipelineLayout plPerson = PipeLayout({dslView, dslMat, dslEmpty, dslSkin});
     VkPipelineLayout plScene = PipeLayout({dslView, dslMat}), plTex = PipeLayout({dslTex}),
                      plTonemap = PipeLayout({dslView, dslTex}),
                      plFsr = PipeLayout({dslFsr}), plUi = PipeLayout({}, 32);
 
     constexpr uint32_t kInFlight = 2, kMaterials = 16, kMatStride = 256;
-    VkDescriptorPoolSize ps[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 8},
+    VkDescriptorPoolSize ps[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 10},
                                  {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 2},
                                  {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8}};
     VkDescriptorPoolCreateInfo pci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    pci.maxSets = 8;
+    pci.maxSets = 10;
     pci.poolSizeCount = 3;
     pci.pPoolSizes = ps;
     VkDescriptorPool pool;
@@ -929,10 +976,12 @@ int main(int argc, char** argv) {
     VkSampler sampler;
     VKC(vkCreateSampler(g.dev, &sci, nullptr, &sampler));
 
-    Buffer viewUbo[kInFlight], inst[kInFlight], cityInst[kInFlight];
+    Buffer viewUbo[kInFlight], inst[kInFlight], cityInst[kInFlight], joints[kInFlight];
     uint32_t tiles = g_opt.tilesX * g_opt.tilesY;
-    VkDescriptorSet viewSet[kInFlight];
+    VkDescriptorSet viewSet[kInFlight], skinSet[kInFlight];
     for (uint32_t i = 0; i < kInFlight; ++i) {
+        joints[i] = MakeBuffer(45 * 64, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+        skinSet[i] = alloc(dslSkin);
         viewUbo[i] = MakeBuffer(sizeof(ViewUbo), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
         inst[i] = MakeBuffer((VkDeviceSize)(tiles + 2) * 64, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
         if (g_opt.vehicles) cityInst[i] = MakeBuffer((VkDeviceSize)g_opt.vehicles * 64, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
@@ -992,6 +1041,11 @@ int main(int argc, char** argv) {
             w.push_back(x);
         };
         ubo(matSet, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, &mbi);
+        VkDescriptorBufferInfo jbi[kInFlight];
+        for (uint32_t i = 0; i < kInFlight; ++i) {
+            jbi[i] = {joints[i].buf, 0, 45 * 64};
+            ubo(skinSet[i], 11, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, &jbi[i]);
+        }
         img(tonemapSet, &ii[0]);
         img(blitSet, &ii[1]);
         img(easuSet, &ii[2]);
@@ -1004,6 +1058,7 @@ int main(int argc, char** argv) {
     // ---- pipelines ----
 #define SPV(a) a, sizeof a
     VkPipeline pScene = MakePipeline({SPV(kSceneVert), SPV(kSceneFrag), plScene, rpScene, true});
+    VkPipeline pPerson = MakePipeline({SPV(kPersonVert), SPV(kSceneFrag), plPerson, rpScene, true, true});
     VkPipeline pTonemap = MakePipeline({SPV(kFullscreenVert), SPV(kTonemapFrag), plTonemap, rpTonemap});
     VkPipeline pEasu = MakePipeline({SPV(kFullscreenVert), SPV(kEasuFrag), plFsr, rpPost});
     VkPipeline pRcas = MakePipeline({SPV(kFullscreenVert), SPV(kRcasFrag), plFsr, rpPost});
@@ -1019,6 +1074,24 @@ int main(int argc, char** argv) {
                                 cubeV[i * 3 + 2] = i & 4 ? 1.f : -1.f;
     const uint16_t cubeI[] = {0, 1, 3, 0, 3, 2, 4, 6, 7, 4, 7, 5, 0, 4, 5, 0, 5, 1,
                               2, 3, 7, 2, 7, 6, 0, 2, 6, 0, 6, 4, 1, 5, 7, 1, 7, 3};
+    // the person: a lower box on joint 0 and an upper box on joint 1, each vertex x, y, z + 4 influences
+    // (joint index + weight 0.999 in the first, nothing in the others), interleaved as 28-byte vertices
+    std::vector<float> personV;
+    std::vector<uint16_t> personI;
+    for (int part = 0; part < 2; ++part) {
+        uint16_t b = (uint16_t)(personV.size() / 7);
+        for (int i = 0; i < 8; ++i) {
+            float y = part == 0 ? (i & 2 ? 0.f : -kPersonHalfH) : (i & 2 ? kPersonHalfH : 0.f);
+            float v[7] = {i & 1 ? kPersonHalfW : -kPersonHalfW, y, i & 4 ? kPersonHalfW : -kPersonHalfW,
+                          (float)part + 0.999f, 0.f, 0.f, 0.f};
+            personV.insert(personV.end(), v, v + 7);
+        }
+        for (uint16_t k : cubeI) personI.push_back((uint16_t)(b + k));
+    }
+    Buffer personVb = MakeBuffer(personV.size() * 4, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT),
+           personIb = MakeBuffer(personI.size() * 2, VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+    std::memcpy(personVb.ptr, personV.data(), personV.size() * 4);
+    std::memcpy(personIb.ptr, personI.data(), personI.size() * 2);
     Buffer quadVb = MakeBuffer(sizeof quadV, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT),
            quadIb = MakeBuffer(sizeof quadI, VK_BUFFER_USAGE_INDEX_BUFFER_BIT),
            cubeVb = MakeBuffer(sizeof cubeV, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT),
@@ -1130,6 +1203,10 @@ int main(int argc, char** argv) {
                 im[ty * g_opt.tilesX + tx] = Mul(Translate(-wallW / 2 + (tx + .5f) * tileW, -wallH / 2 + (ty + .5f) * tileH, kWallZ),
                                                  Scale(tileW, tileH, 1.f));
         im[tiles] = Translate(CubeX(f), 0.f, kCubeZ);
+        Mat4* jm = (Mat4*)joints[slot].ptr;  // the person's joints, in world space as in TF3
+        for (int k = 0; k < 45; ++k) jm[k] = Mat4{};
+        jm[0] = Translate(PersonX(f), kPersonY, kPersonZ);
+        jm[1] = Translate(PersonX(f), kPersonY + PersonBob(f), kPersonZ);
         im[tiles + 1] = Translate(kParkedX, kParkedY, kCubeZ);
         // vehicles: rows in front of the wall, 1 in 20 driving back and forth, the rest parked
         Mat4* vm = (Mat4*)cityInst[slot].ptr;
@@ -1245,6 +1322,15 @@ int main(int argc, char** argv) {
                 vkCmdBindVertexBuffers(cb, 0, 1, &cubeVb.buf, &zero);
                 vkCmdBindIndexBuffer(cb, cubeIb.buf, 0, VK_INDEX_TYPE_UINT16);
                 vkCmdDrawIndexed(cb, 36, 2, 0, 0, tiles);  // the moving cube and the parked one
+                // the animated person (skinned, set 3 = its joints), as TF3 draws people and animals
+                vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pPerson);
+                vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, plPerson, 0, 1, &viewSet[slot], 0, nullptr);
+                vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, plPerson, 1, 1, &matSet, 1, &cubeOff);
+                vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, plPerson, 3, 1, &skinSet[slot], 0, nullptr);
+                vkCmdBindVertexBuffers(cb, 0, 1, &personVb.buf, &zero);
+                vkCmdBindIndexBuffer(cb, personIb.buf, 0, VK_INDEX_TYPE_UINT16);
+                vkCmdDrawIndexed(cb, (uint32_t)personI.size(), 1, 0, 0, 0);
+                vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pScene);
             }
             vkCmdEndRenderPass(cb);
             if (nThreads == 1) copyContourDepth(cb);  // one part only: after it

@@ -277,6 +277,7 @@ struct Config {
     int jitterScreenPasses = 0; // debug: 1 = also jitter full-screen passes (reflections, AO, bloom), as before 0.2
     int jitterOtherTargets = 1; // jitter 3D draws into every render-size target, not just the main 3D pass
     int objectMotion = 0;       // motion vectors for moving objects (vehicles), not just the camera; off by default for now (crash/corruption reports)
+    int skinMotion = 1;         // with object_motion=1: also animated models (people, animals), from their joint matrices
     int objectDepthTest = 1;    // debug: 0 = draw object motion even where the object is hidden
     int fixHighlightDepth = 1;  // keep the hover highlight's overlay from writing depth (needs a restart)
     bool mipBiasAuto = true;    // texture LOD bias: log2(render/display), -1 at 50% (needs a restart)
@@ -371,6 +372,7 @@ bool LoadConfig() {
         else if (k == "jitter_other_targets") c.jitterOtherTargets = iv;
         else if (k == "jitter_mode" || k == "debug_serialize") {}  // retired settings
         else if (k == "object_motion") c.objectMotion = iv;
+        else if (k == "skin_motion") c.skinMotion = iv;
         else if (k == "object_depth_test") c.objectDepthTest = iv;
         else if (k == "fix_highlight_depth") c.fixHighlightDepth = iv;
         else if (k == "sharpness") c.sharpness = std::min(std::max(fv, 0.f), 1.f);
@@ -635,6 +637,7 @@ struct BoundSet {
 // matrices on two consecutive frames and logs whether objects can be followed between frames.
 struct VsInfo {
     int mdlLoc = -1, posLoc = -1;
+    int inflLoc = -1;  // skinned: attrInfluence (joint index + weight per component)
     bool skinned = false;
     std::string tag;  // its attr*/instAttr* input names, to recognise it (draw log, highlight fix)
     // Inputs whose values reach gl_Position (from the SPIR-V data flow), as {location, name}.
@@ -652,6 +655,25 @@ struct PipeVtx {
     bool posInstanceRate = false;
     VkPrimitiveTopology topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
     bool primitiveRestart = false;
+    // skinned models: where attrInfluence comes from
+    uint32_t inflBinding = UINT32_MAX;
+    VkFormat inflFormat = VK_FORMAT_UNDEFINED;
+    uint32_t inflOffset = 0, inflStride = 0;
+    bool inflInstanceRate = false;
+};
+// One game draw of an animated (skinned) model, replayed by the skin pass with last frame's joints.
+struct SkinDraw {
+    PipeVtx layout;
+    VkBuffer posBuf = VK_NULL_HANDLE, inflBuf = VK_NULL_HANDLE, ib = VK_NULL_HANDLE;
+    VkDeviceSize posOff = 0, inflOff = 0, ibOff = 0;
+    VkIndexType ibType = VK_INDEX_TYPE_UINT16;
+    bool indexed = false;
+    uint32_t count = 0, first = 0;
+    int32_t vertexOffset = 0;
+    VkBuffer jointsBuf = VK_NULL_HANDLE;  // the game's u_skinned block (set 3 binding 11) for this draw
+    VkDeviceSize jointsOff = 0, jointsLen = 0;
+    uint64_t mesh = 0;
+    uint32_t cmd = 0;               // its entry in our joints/indirect buffers (assigned when recorded)
 };
 // One game draw of a (possibly) moving mesh, replayed by the object motion pass.
 struct ObjDraw {
@@ -724,6 +746,10 @@ struct CmdState {
     std::vector<ObjDraw> objDraws;
     uint32_t objSlot = 0;
     bool objPending = false;
+    // skin pass recorded in this command buffer; the joints are copied at submit
+    std::vector<SkinDraw> skinDraws;
+    uint32_t skinSlot = 0;
+    bool skinPending = false;
     // the blit search (OnDraw) only runs again when a descriptor set was bound since the last one
     uint32_t setsGen = 0, blitGen = UINT32_MAX;
     std::pair<int, int> blitHit{-1, -1};
@@ -920,6 +946,7 @@ struct HotState {
     std::atomic<bool> drawLog{false};          // the draw log (Ctrl+Shift+L) covers this frame
     std::atomic<bool> probe{false};            // ProbeFrame(g_frame): read the model matrices this frame
     std::atomic<bool> objects{false};          // object motion on and some meshes known to move
+    std::atomic<bool> skin{false};             // motion vectors for skinned models (people, animals)
     std::atomic<bool> jitter{false};           // ViewportJitterOn()
     std::atomic<bool> jitterScreen{false};     // jitter_screen_passes
     std::atomic<bool> jitterOther{false};      // jitter_other_targets
@@ -1260,6 +1287,19 @@ struct Dlss {
     VkBuffer objIndBuf = VK_NULL_HANDLE;
     char* objIndPtr = nullptr;
     uint64_t objCounter = 0;
+    // skinned models (people, animals): kSkinSlots x kSkinMax entries of this frame's and last frame's
+    // joints, and the skin pass's draw commands (enabled at submit for the models that moved)
+    VkDescriptorSetLayout skinSetLayout = VK_NULL_HANDLE;
+    VkPipelineLayout skinPipeLayout = VK_NULL_HANDLE;
+    VkDescriptorSet skinSet = VK_NULL_HANDLE;
+    VkShaderModule skinVs = VK_NULL_HANDLE;
+    std::map<std::string, VkPipeline> skinPipelines;  // keyed by vertex layout
+    VkBuffer skinBuf = VK_NULL_HANDLE;
+    char* skinPtr = nullptr;
+    VkBuffer skinIndBuf = VK_NULL_HANDLE;
+    char* skinIndPtr = nullptr;
+    bool skinFailed = false;
+    uint64_t skinCounter = 0;
     std::vector<VkDeviceMemory> memories;
 } g_dlss;
 
@@ -2803,13 +2843,249 @@ void ObjRecordDraw(CmdState& cs, uint64_t mesh, bool indexed, uint32_t count, ui
     g_objFrame.draws.push_back(od);
 }
 
+// ---------------------------------------------------------------------------------------------
+// Skin pass: motion vectors for animated models (people, animals)
+// ---------------------------------------------------------------------------------------------
+// TF3 draws them with shaders/mat/vs/skinning/*.vs: no model matrix, but 45 joint matrices in world
+// space (u_skinned, set 3 binding 11) and a per-vertex attrInfluence (joint index + weight in each
+// component). The camera pass gives them only the camera's motion, so walking people and animals
+// smear. Here each skinned draw of the main 3D pass is replayed into the motion-vector image with
+// skin_mv.vert, which skins every vertex with this frame's joints and last frame's. Last frame's are
+// those of the same model nearest to where this one stands (its first joint), matched like vehicles
+// (obj_match.h). Characters that didn't move or animate are left out at submit.
+const uint32_t kSkinVsSpirv[] = {
+#include "skin_mv_vert.spv.inc"
+};
+constexpr uint32_t kSkinSlots = 8;                  // command buffers in flight, like kObjSlots
+constexpr uint32_t kSkinMax = 512;                  // skinned draws per frame
+constexpr uint32_t kJoints = 45, kJointsBytes = kJoints * 64;
+constexpr uint32_t kSkinStride = 5888;              // 2 x kJointsBytes, rounded up to a multiple of 256
+
+struct SkinFrame {
+    uint64_t frame = UINT64_MAX;
+    std::vector<SkinDraw> draws;
+    std::unordered_set<uint64_t> seen;  // the depth prepass and the colour pass draw the same model
+} g_skinFrame;
+struct SkinStats {
+    uint64_t frames = 0, draws = 0, drawn = 0, unmatched = 0, unread = 0;
+} g_skinStats;
+
+bool EnsureSkinResources(DeviceData* d) {
+    if (g_dlss.skinFailed) return false;
+    if (g_dlss.skinPipeLayout) return true;
+    g_dlss.skinFailed = true;  // cleared on success
+    VkDescriptorSetLayoutBinding b{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr};
+    VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    li.bindingCount = 1;
+    li.pBindings = &b;
+    if (d->CreateDescriptorSetLayout(d->device, &li, nullptr, &g_dlss.skinSetLayout) != VK_SUCCESS) return false;
+    VkDescriptorSetLayout sets[2] = {g_dlss.objSetLayout, g_dlss.skinSetLayout};
+    VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    pli.setLayoutCount = 2;
+    pli.pSetLayouts = sets;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    if (d->CreatePipelineLayout(d->device, &pli, nullptr, &layout) != VK_SUCCESS) return false;
+    VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1};
+    VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    pi.maxSets = 1;
+    pi.poolSizeCount = 1;
+    pi.pPoolSizes = &size;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    if (d->CreateDescriptorPool(d->device, &pi, nullptr, &pool) != VK_SUCCESS) return false;
+    VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    ai.descriptorPool = pool;
+    ai.descriptorSetCount = 1;
+    ai.pSetLayouts = &g_dlss.skinSetLayout;
+    if (d->AllocateDescriptorSets(d->device, &ai, &g_dlss.skinSet) != VK_SUCCESS) return false;
+    VkShaderModuleCreateInfo si{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    si.codeSize = sizeof kSkinVsSpirv;
+    si.pCode = kSkinVsSpirv;
+    if (d->CreateShaderModule(d->device, &si, nullptr, &g_dlss.skinVs) != VK_SUCCESS) return false;
+    if (!CreateBuffer(d, (VkDeviceSize)kSkinSlots * kSkinMax * kSkinStride, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &g_dlss.skinBuf,
+                      &g_dlss.skinPtr))
+        return false;
+    if (!CreateBuffer(d, (VkDeviceSize)kSkinSlots * kSkinMax * sizeof(VkDrawIndexedIndirectCommand),
+                      VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
+                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &g_dlss.skinIndBuf,
+                      &g_dlss.skinIndPtr))
+        return false;
+    VkDescriptorBufferInfo bi{g_dlss.skinBuf, 0, 2 * kJointsBytes};
+    VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    w.dstSet = g_dlss.skinSet;
+    w.dstBinding = 0;
+    w.descriptorCount = 1;
+    w.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+    w.pBufferInfo = &bi;
+    d->UpdateDescriptorSets(d->device, 1, &w, 0, nullptr);
+    g_dlss.skinPipeLayout = layout;
+    g_dlss.skinFailed = false;
+    Log("[skin] skin pass ready");
+    return true;
+}
+
+bool SkinInflFormatOk(VkFormat f) {
+    return f == VK_FORMAT_R32G32B32A32_SFLOAT || f == VK_FORMAT_R16G16B16A16_SFLOAT;
+}
+
+VkPipeline SkinPipeline(DeviceData* d, const PipeVtx& p) {
+    char k[160];
+    std::snprintf(k, sizeof k, "%d/%u/%u|%d/%u/%u|%d/%d", (int)p.posFormat, p.posOffset, p.posStride,
+                  (int)p.inflFormat, p.inflOffset, p.inflStride, (int)p.topology, (int)p.primitiveRestart);
+    std::string key = k;
+    auto it = g_dlss.skinPipelines.find(key);
+    if (it != g_dlss.skinPipelines.end()) return it->second;
+    VkVertexInputBindingDescription bind[2] = {{0, p.posStride, VK_VERTEX_INPUT_RATE_VERTEX},
+                                               {1, p.inflStride, VK_VERTEX_INPUT_RATE_VERTEX}};
+    VkVertexInputAttributeDescription attr[2] = {{0, 0, p.posFormat, p.posOffset}, {1, 1, p.inflFormat, p.inflOffset}};
+    VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    vi.vertexBindingDescriptionCount = 2;
+    vi.pVertexBindingDescriptions = bind;
+    vi.vertexAttributeDescriptionCount = 2;
+    vi.pVertexAttributeDescriptions = attr;
+    VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+    ia.topology = p.topology;
+    ia.primitiveRestartEnable = p.primitiveRestart;
+    VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+    vp.viewportCount = vp.scissorCount = 1;
+    VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+    rs.polygonMode = VK_POLYGON_MODE_FILL;
+    rs.cullMode = VK_CULL_MODE_NONE;
+    rs.lineWidth = 1.f;
+    VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineColorBlendAttachmentState cba{};
+    cba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT;
+    VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+    cb.attachmentCount = 1;
+    cb.pAttachments = &cba;
+    VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+    ds.dynamicStateCount = 2;
+    ds.pDynamicStates = dyn;
+    VkPipelineShaderStageCreateInfo st[2] = {};
+    st[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, g_dlss.skinVs,
+             "main", nullptr};
+    st[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, g_dlss.objFs,
+             "main", nullptr};
+    VkGraphicsPipelineCreateInfo gi{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+    gi.stageCount = 2;
+    gi.pStages = st;
+    gi.pVertexInputState = &vi;
+    gi.pInputAssemblyState = &ia;
+    gi.pViewportState = &vp;
+    gi.pRasterizationState = &rs;
+    gi.pMultisampleState = &ms;
+    gi.pColorBlendState = &cb;
+    gi.pDynamicState = &ds;
+    gi.layout = g_dlss.skinPipeLayout;
+    gi.renderPass = g_dlss.objRenderPass;
+    VkPipeline pipe = VK_NULL_HANDLE;
+    // straight to the driver: our own CreateGraphicsPipelines hook must not patch or track it
+    if (d->CreateGraphicsPipelines(d->device, VK_NULL_HANDLE, 1, &gi, nullptr, &pipe) != VK_SUCCESS) pipe = VK_NULL_HANDLE;
+    g_dlss.skinPipelines[key] = pipe;
+    Log("[skin] pipeline for layout %s: %s", key.c_str(), pipe ? "created" : "FAILED");
+    return pipe;
+}
+
+// Every scene draw, without a lock: is this one of an animated model the skin pass can replay?
+bool SkinCandidate(const CmdState& cs, uint32_t instanceCount) {
+    if (!g_hot.skin.load(std::memory_order_relaxed) || !cs.fbIsScene || instanceCount != 1 || !cs.pipe ||
+        !cs.pipe->hasVtx || cs.sets.size() < 4)
+        return false;
+    const PipeVtx& pv = cs.pipe->vtx;
+    return pv.skinned && IsTriangles(pv.topology) && pv.posBinding < 16 && FormatComps(pv.posFormat) &&
+           !pv.posInstanceRate && pv.inflBinding < 16 && !pv.inflInstanceRate && SkinInflFormatOk(pv.inflFormat);
+}
+
+// For a draw SkinCandidate picked: remember it, with where its joints are. Caller holds g_t.
+void SkinRecordDraw(CmdState& cs, bool indexed, uint32_t count, uint32_t first, int32_t vertexOffset) {
+    const PipeVtx& pv = cs.pipe->vtx;
+    if (g_skinFrame.frame != g_frame) {
+        g_skinFrame = SkinFrame{};
+        g_skinFrame.frame = g_frame;
+    }
+    if (g_skinFrame.draws.size() >= kSkinMax) return;
+    SkinDraw sd;
+    {   // the joints: set 3, binding 11 (u_skinned), plus its dynamic offset
+        const BoundSet& bs = cs.sets[3];
+        std::shared_lock<std::shared_mutex> dl(g_descLock);
+        auto c = g_setContents.find(bs.set);
+        if (c == g_setContents.end()) return;
+        auto b = c->second.find(11);
+        if (b == c->second.end() || b->second.empty()) return;
+        const DescItem& di = b->second[0];
+        if (di.type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER && di.type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) return;
+        sd.jointsBuf = di.buffer;
+        sd.jointsOff = di.offset;
+        for (const auto& [binding, o] : bs.dyn)
+            if (binding == 11) sd.jointsOff += o;
+        sd.jointsLen = di.range == VK_WHOLE_SIZE ? kJointsBytes : std::min<VkDeviceSize>(di.range, kJointsBytes);
+    }
+    sd.layout = pv;
+    sd.posBuf = cs.vb[pv.posBinding].first;
+    sd.posOff = cs.vb[pv.posBinding].second;
+    sd.inflBuf = cs.vb[pv.inflBinding].first;
+    sd.inflOff = cs.vb[pv.inflBinding].second;
+    if (!sd.jointsBuf || !sd.posBuf || !sd.inflBuf || (indexed && !cs.ib) || sd.jointsLen < 64) return;
+    sd.ib = cs.ib;
+    sd.ibOff = cs.ibOff;
+    sd.ibType = cs.ibType;
+    sd.indexed = indexed;
+    sd.count = count;
+    sd.first = first;
+    sd.vertexOffset = vertexOffset;
+    sd.mesh = MeshHash(cs, pv, indexed, count, first, vertexOffset);
+    if (!g_skinFrame.seen.insert(Mix(Mix(sd.mesh, (uint64_t)(uintptr_t)sd.jointsBuf), sd.jointsOff)).second) return;
+    g_skinFrame.draws.push_back(sd);
+}
+
+// Inside the object pass's render pass (RecordObjectPass): replay this frame's skinned draws. Each one
+// draws nothing until SkinFillPrev enables it at submit.
+void RecordSkinDraws(DeviceData* d, VkCommandBuffer cb, CmdState& cs, uint32_t dyn) {
+    cs.skinDraws.clear();
+    uint32_t slot = (uint32_t)(g_dlss.skinCounter++ % kSkinSlots);
+    VkPipeline bound = VK_NULL_HANDLE;
+    for (SkinDraw sd : g_skinFrame.draws) {
+        VkPipeline pipe = SkinPipeline(d, sd.layout);
+        if (!pipe) continue;
+        if (pipe != bound) {
+            d->CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+            bound = pipe;
+        }
+        sd.cmd = (uint32_t)cs.skinDraws.size();
+        uint32_t entry = slot * kSkinMax + sd.cmd;
+        VkDescriptorSet sets[2] = {g_dlss.objSet, g_dlss.skinSet};
+        uint32_t dyns[2] = {dyn, entry * kSkinStride};
+        d->CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_dlss.skinPipeLayout, 0, 2, sets, 2, dyns);
+        VkBuffer bufs[2] = {sd.posBuf, sd.inflBuf};
+        VkDeviceSize offs[2] = {sd.posOff, sd.inflOff};
+        d->CmdBindVertexBuffers(cb, 0, 2, bufs, offs);
+        VkDeviceSize cmdOff = (VkDeviceSize)entry * sizeof(VkDrawIndexedIndirectCommand);
+        auto* ic = reinterpret_cast<VkDrawIndexedIndirectCommand*>(g_dlss.skinIndPtr + cmdOff);
+        if (sd.indexed) {
+            *ic = {sd.count, 0, sd.first, sd.vertexOffset, 0};
+            d->CmdBindIndexBuffer(cb, sd.ib, sd.ibOff, sd.ibType);
+            d->CmdDrawIndexedIndirect(cb, g_dlss.skinIndBuf, cmdOff, 1, sizeof(VkDrawIndexedIndirectCommand));
+        } else {
+            *reinterpret_cast<VkDrawIndirectCommand*>(ic) = {sd.count, 0, sd.first, 0};
+            d->CmdDrawIndirect(cb, g_dlss.skinIndBuf, cmdOff, 1, sizeof(VkDrawIndexedIndirectCommand));
+        }
+        cs.skinDraws.push_back(sd);
+    }
+    cs.skinSlot = slot;
+    cs.skinPending = !cs.skinDraws.empty();
+}
+
 // In RecordUpscale, after the camera motion vectors are in mvImage (TRANSFER_DST layout).
 // Returns true if the pass was recorded (mvImage is then in COLOR_ATTACHMENT layout).
 bool RecordObjectPass(DeviceData* d, VkCommandBuffer cb, CmdState& cs, VkImageView depthView, uint32_t dyn) {
-    if (!g_cfg.objectMotion || g_objFrame.frame != g_frame || g_objFrame.draws.empty() ||
-        !g_dlss.sceneVpValid)
-        return false;
+    bool haveObj = g_cfg.objectMotion && g_objFrame.frame == g_frame && !g_objFrame.draws.empty();
+    bool haveSkin = g_cfg.objectMotion && g_cfg.skinMotion && g_skinFrame.frame == g_frame && !g_skinFrame.draws.empty();
+    if ((!haveObj && !haveSkin) || !g_dlss.sceneVpValid) return false;
     if (!EnsureObjResources(d)) return false;
+    if (haveSkin && !EnsureSkinResources(d)) haveSkin = false;
+    if (!haveObj && !haveSkin) return false;
     if (g_dlss.objDepthView != depthView || !g_dlss.objSet) {
         bool isNew = false;
         VkDescriptorSet set = CachedSetRaw(d, g_dlss.objSets, depthView, g_dlss.objPool, g_dlss.objSetLayout,
@@ -2871,7 +3147,8 @@ bool RecordObjectPass(DeviceData* d, VkCommandBuffer cb, CmdState& cs, VkImageVi
     cs.objDraws.clear();
     uint32_t next = 0;
     VkPipeline bound = VK_NULL_HANDLE;
-    for (ObjDraw od : g_objFrame.draws) {
+    static const std::vector<ObjDraw> kNoDraws;
+    for (ObjDraw od : haveObj ? g_objFrame.draws : kNoDraws) {
         VkPipeline pipe = ObjPipeline(d, od.layout);
         if (!pipe) continue;
         if (pipe != bound) {
@@ -2898,6 +3175,8 @@ bool RecordObjectPass(DeviceData* d, VkCommandBuffer cb, CmdState& cs, VkImageVi
         }
         cs.objDraws.push_back(od);
     }
+    if (haveSkin) RecordSkinDraws(d, cb, cs, dyn);
+    else cs.skinDraws.clear(), cs.skinPending = false;
     d->CmdEndRenderPass(cb);
     g_dlss.objSetUsed = true;
     cs.objSlot = slot;
@@ -3054,6 +3333,104 @@ void ObjFillPrev(CmdState& cs) {
             g_movingMeshes.size(), (unsigned long long)moved, predicted, (unsigned long long)unmatched,
             (unsigned long long)g_objStats.frames, (unsigned long long)g_objStats.instances,
             (unsigned long long)g_objStats.moved);
+}
+
+// At submit: copy each replayed character's joints, find last frame's joints of the same character
+// and enable the draws of those that moved or animated.
+struct SkinPrevChar {
+    std::array<float, kJoints * 16> joints;
+};
+struct SkinMatchState {
+    std::unordered_map<uint64_t, std::vector<objmatch::PrevInst>> prevInst, nextInst;  // mesh -> first joints
+    std::unordered_map<uint64_t, std::vector<SkinPrevChar>> prev, next;              // mesh -> all joints
+    uint64_t frame = UINT64_MAX;
+} g_sm;
+
+void SkinFillPrev(CmdState& cs) {
+    if (!cs.skinPending || !g_dlss.skinPtr) return;
+    cs.skinPending = false;
+    SkinMatchState& s = g_sm;
+    if (s.frame == UINT64_MAX || s.frame + 1 != g_frame) {
+        s.prevInst.clear();
+        s.prev.clear();
+    }
+    size_t n = cs.skinDraws.size();
+    std::vector<SkinPrevChar> cur(n);
+    std::vector<char> valid(n, 0);
+    std::unordered_map<uint64_t, std::vector<uint32_t>> byMesh;
+    for (uint32_t i = 0; i < (uint32_t)n; ++i) {
+        const SkinDraw& sd = cs.skinDraws[i];
+        cur[i].joints.fill(0.f);
+        if (char* src = RefData(sd.jointsBuf, sd.jointsOff, sd.jointsLen)) {
+            CopyFromMapped(cur[i].joints.data(), src, (size_t)sd.jointsLen);
+            valid[i] = 1;
+            byMesh[sd.mesh].push_back(i);
+        } else {
+            ++g_skinStats.unread;
+        }
+    }
+    for (auto& [m, v] : s.nextInst) v.clear();
+    for (auto& [m, v] : s.next) v.clear();
+    uint64_t drawn = 0, unmatched = 0;
+    std::vector<float> trans;
+    std::vector<int> match;
+    for (auto& [mesh, idx] : byMesh) {
+        auto pi = s.prevInst.find(mesh);
+        auto pj = s.prev.find(mesh);
+        bool have = pi != s.prevInst.end() && pj != s.prev.end() && !pi->second.empty() &&
+                    pi->second.size() == pj->second.size();
+        match.assign(idx.size(), -1);
+        if (have) {
+            trans.resize(idx.size() * 3);
+            for (size_t k = 0; k < idx.size(); ++k) std::memcpy(&trans[k * 3], &cur[idx[k]].joints[12], 12);
+            objmatch::MeshGrids grids;
+            objmatch::MatchAll(trans.data(), (uint32_t)idx.size(), pi->second, grids, [](uint32_t) { return -1; },
+                               match);
+        }
+        auto& ni = s.nextInst[mesh];
+        auto& nj = s.next[mesh];
+        for (size_t k = 0; k < idx.size(); ++k) {
+            uint32_t i = idx[k];
+            const SkinDraw& sd = cs.skinDraws[i];
+            const float* prevJ = match[k] >= 0 ? pj->second[match[k]].joints.data() : cur[i].joints.data();
+            char* dst = g_dlss.skinPtr + ((size_t)cs.skinSlot * kSkinMax + sd.cmd) * kSkinStride;
+            std::memcpy(dst, cur[i].joints.data(), kJointsBytes);
+            std::memcpy(dst + kJointsBytes, prevJ, kJointsBytes);
+            if (match[k] < 0) ++unmatched;
+            else if (std::memcmp(prevJ, cur[i].joints.data(), kJointsBytes) != 0) {
+                auto* ic = reinterpret_cast<VkDrawIndexedIndirectCommand*>(
+                    g_dlss.skinIndPtr + ((size_t)cs.skinSlot * kSkinMax + sd.cmd) * sizeof(VkDrawIndexedIndirectCommand));
+                ic->instanceCount = 1;  // the same field in VkDrawIndirectCommand
+                ++drawn;
+            }
+            objmatch::PrevInst p{};
+            std::memcpy(p.m, cur[i].joints.data(), 64);
+            if (match[k] >= 0)
+                for (int a = 0; a < 3; ++a) p.vel[a] = cur[i].joints[12 + a] - pi->second[match[k]].m[12 + a];
+            ni.push_back(p);
+            nj.push_back(cur[i]);
+        }
+    }
+    std::swap(s.prevInst, s.nextInst);
+    std::swap(s.prev, s.next);
+    if (g_frame % 600 == 0) {  // forget models that are gone
+        for (auto it = s.prevInst.begin(); it != s.prevInst.end();)
+            it = it->second.empty() ? s.prevInst.erase(it) : std::next(it);
+        for (auto it = s.prev.begin(); it != s.prev.end();) it = it->second.empty() ? s.prev.erase(it) : std::next(it);
+        s.nextInst.clear();
+        s.next.clear();
+    }
+    s.frame = g_frame;
+    ++g_skinStats.frames;
+    g_skinStats.draws += n;
+    g_skinStats.drawn += drawn;
+    g_skinStats.unmatched += unmatched;
+    if (LogFrame(g_frame))
+        Log("[skin] frame %llu: %zu skinned draws, %llu moved or animated, %llu unmatched (totals: %llu frames, "
+            "%llu draws, %llu drawn, %llu not readable)",
+            (unsigned long long)g_frame, n, (unsigned long long)drawn, (unsigned long long)unmatched,
+            (unsigned long long)g_skinStats.frames, (unsigned long long)g_skinStats.draws,
+            (unsigned long long)g_skinStats.drawn, (unsigned long long)g_skinStats.unread);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -5449,6 +5826,7 @@ VsInfo ParseVertexShader(const uint32_t* w, size_t words) {
         if (l == locs.end()) continue;
         if (nm == "instAttrModel") vi.mdlLoc = l->second;
         else if (nm == "attrPosition") vi.posLoc = l->second;
+        else if (nm == "attrInfluence") vi.inflLoc = l->second;
     }
     if (vi.mdlLoc >= 0 || vi.skinned) vi.traced = TracePositionInputs(w, words, names, locs, vi.posInputs);
     return vi;
@@ -5752,6 +6130,31 @@ static VKAPI_ATTR VkResult VKAPI_CALL tf3_CreateGraphicsPipelines(VkDevice devic
                     if (pv.hasMdl && bd.binding == pv.mdlBinding) {
                         pv.stride = bd.stride;
                         pv.instanceRate = bd.inputRate == VK_VERTEX_INPUT_RATE_INSTANCE;
+                    }
+                }
+                if (pv.skinned && vi->second.inflLoc >= 0) {  // where attrInfluence comes from
+                    for (uint32_t a = 0; a < vis->vertexAttributeDescriptionCount; ++a) {
+                        const auto& ad = vis->pVertexAttributeDescriptions[a];
+                        if ((int)ad.location != vi->second.inflLoc) continue;
+                        pv.inflBinding = ad.binding;
+                        pv.inflFormat = ad.format;
+                        pv.inflOffset = ad.offset;
+                    }
+                    for (uint32_t b = 0; b < vis->vertexBindingDescriptionCount; ++b) {
+                        const auto& bd = vis->pVertexBindingDescriptions[b];
+                        if (bd.binding == pv.inflBinding) {
+                            pv.inflStride = bd.stride;
+                            pv.inflInstanceRate = bd.inputRate == VK_VERTEX_INPUT_RATE_INSTANCE;
+                        }
+                    }
+                    static int skinLogged = 0;
+                    if (skinLogged < 4) {
+                        ++skinLogged;
+                        Log("[skin] pipeline %s: position binding %d format %d, influences binding %d format %d "
+                            "offset %u stride %u",
+                            H(pPipelines[i]).c_str(), pv.posBinding == UINT32_MAX ? -1 : (int)pv.posBinding,
+                            (int)pv.posFormat, pv.inflBinding == UINT32_MAX ? -1 : (int)pv.inflBinding,
+                            (int)pv.inflFormat, pv.inflOffset, pv.inflStride);
                     }
                 }
                 g_pipeVtx[pPipelines[i]] = pv;
@@ -6646,6 +7049,7 @@ void UpdateHot() {
         if (last + kObjMeshKeep >= g_frame) snap->insert(mesh);
     if (!g_movingSnap || *g_movingSnap != *snap) g_movingSnap = std::move(snap);
     g_hot.objects.store(g_cfg.objectMotion && g_cfg.motionVectors && !g_movingSnap->empty(), std::memory_order_relaxed);
+    g_hot.skin.store(g_cfg.objectMotion && g_cfg.motionVectors && g_cfg.skinMotion, std::memory_order_relaxed);
     g_hot.jitter.store(ViewportJitterOn(), std::memory_order_relaxed);
     g_hot.jitterScreen.store(g_cfg.jitterScreenPasses != 0, std::memory_order_relaxed);
     g_hot.jitterOther.store(g_cfg.jitterOtherTargets != 0, std::memory_order_relaxed);
@@ -6706,8 +7110,9 @@ bool BeforeDraw(DeviceData* d, VkCommandBuffer cb, bool indexed, uint32_t count,
     CmdState& cs = CmdFor(cb);
     ProbeDraw(cs, indexed, count, instances, first, vertexOffset, firstInstance);
     uint64_t mesh = ObjCandidate(cs, indexed, count, instances, first, vertexOffset);
+    bool skin = SkinCandidate(cs, instances);
     ApplyViewport(d, cb, cs);
-    bool slow = mesh || cs.kind != Kind::Other || g_hot.drawLog.load(std::memory_order_relaxed) ||
+    bool slow = mesh || skin || cs.kind != Kind::Other || g_hot.drawLog.load(std::memory_order_relaxed) ||
                 // OnDraw: still looking for the camera buffer, and a set was bound since the last look
                 (cs.fbIsScene && !cs.hasView && !cs.sets.empty() && cs.viewGen != cs.setsGen) ||
                 // OnDraw: after RCAS, the blit search or the swap itself
@@ -6716,6 +7121,7 @@ bool BeforeDraw(DeviceData* d, VkCommandBuffer cb, bool indexed, uint32_t count,
     TLock lk(g_t);
     LogSceneDraw(cb, cs, indexed, count, instances, firstInstance);
     if (mesh) ObjRecordDraw(cs, mesh, indexed, count, instances, first, vertexOffset, firstInstance);
+    if (skin) SkinRecordDraw(cs, indexed, count, first, vertexOffset);
     plan = OnDraw(d, cs);
     if (cs.kind == Kind::FsrEasu) GpuMark(d, cb, kGmGameFsr);
     return !SkipGameFsrDraw(cs);
@@ -6759,6 +7165,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL tf3_QueueSubmit(VkQueue queue, uint32_t su
                     cs.mvPending = false;
                 }
                 ObjFillPrev(cs);
+                SkinFillPrev(cs);
                 ProbeCollect(cs);
             }
         if (LogFrame(g_frame) && g_lastViewLogFrame != g_frame)
