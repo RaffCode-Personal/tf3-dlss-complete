@@ -32,6 +32,7 @@
 
 #include "nvsdk_ngx_vk.h"
 #include "obj_match.h"
+#include "../proxy/fg_bridge.h"
 #include "nvsdk_ngx_helpers_vk.h"
 
 // AMD FidelityFX API (FSR 3.1). Headers only: amd_fidelityfx_vk.dll is loaded at run time.
@@ -393,6 +394,7 @@ bool LoadConfig() {
         else if (k == "gpu_crash_info") c.gpuCrashInfo = iv;
         else if (k == "contour_fix") c.contourFix = iv;
         else if (k == "contour_debug") c.contourDebug = iv;
+        else if (k == "frame_generation" || k == "fg_frames") {}  // read by version.dll (proxy/fg_host.cpp)
         else Log("[cfg] unknown setting '%s' ignored", k.c_str());
     }
     g_cfg = c;
@@ -964,6 +966,19 @@ uint32_t g_sceneRenderW = 0;  // width of the scene depth buffer = render width
 
 uint64_t g_frame = 0;
 uint64_t g_firstFsrFrame = 0;
+// Frame generation (version.dll hosts it with Streamline, see proxy/fg_bridge.h): what this frame
+// gives it, recorded when the frame is upscaled, and the camera of this and the previous frame.
+std::atomic<bool> g_fgAttached{false};  // version.dll does the once-per-frame present work
+struct FgRecord {
+    uint64_t frame = UINT64_MAX;
+    Tf3FgImage depth{}, mvec{}, hudless{};
+    float jitter[2] = {0.f, 0.f};
+    bool reset = true;
+} g_fgRec;
+struct FgCamera {
+    uint64_t frame = UINT64_MAX, prevFrame = UINT64_MAX;
+    float cur[116] = {}, prev[116] = {};
+} g_fgCam;
 uint64_t g_lastViewLogFrame = UINT64_MAX;
 uint64_t g_lastBlitLogFrame = UINT64_MAX;
 uint64_t g_lastDlssFrame = UINT64_MAX;
@@ -2161,6 +2176,14 @@ void UploadMvMatrices(const CmdState& cs) {
             u.sizeAndScale[2] = 0.f;
             std::memcpy(g_dlss.uboPtr + cs.mvSlot * kMvStride, &u, sizeof u);
             return;
+        }
+        if (g_fgCam.frame != g_frame) {  // frame generation's camera constants (fg_bridge.h)
+            if (g_fgCam.frame != UINT64_MAX) {
+                std::memcpy(g_fgCam.prev, g_fgCam.cur, sizeof g_fgCam.cur);
+                g_fgCam.prevFrame = g_fgCam.frame;
+            }
+            std::memcpy(g_fgCam.cur, v, kViewSize);
+            g_fgCam.frame = g_frame;
         }
         float pv[16], cam[3];  // the camera data is never jittered (jitter goes through the viewport)
         std::memcpy(pv, v + ViewOff::projView, 64);
@@ -4522,6 +4545,7 @@ void RecordUpscale(DeviceData* d, VkCommandBuffer cb, CmdState& cs) {
         cs.jitterSet = true;
     }
     bool ok = false;
+    bool resetWas = g_dlss.resetNext;
     unsigned dlssResult = 0;
     if (backend == Backend::Dlss) {
         VkImageSubresourceRange colorRange{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
@@ -4589,6 +4613,24 @@ void RecordUpscale(DeviceData* d, VkCommandBuffer cb, CmdState& cs) {
     cs.dlssDone = true;
     g_dlss.resetNext = false;
     g_lastDlssFrame = g_frame;
+    if (cs.mvPending) {  // frame generation's inputs, all read-only from here to the next frame's upscale
+        const VkImageLayout RO_ = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        g_fgRec.frame = g_frame;
+        g_fgRec.depth = {g_dlss.depth32Image, g_dlss.depth32View, VK_FORMAT_R32_SFLOAT, RO_,
+                         VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                         ci.w, ci.h};
+        g_fgRec.mvec = {g_dlss.mvImage, g_dlss.mvView, VK_FORMAT_R16G16_SFLOAT, RO_,
+                        VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                        ci.w, ci.h};
+        g_fgRec.hudless = {g_dlss.outImage, g_dlss.outView, VK_FORMAT_R8G8B8A8_UNORM, RO_,
+                           VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                               VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                           g_dlss.outW, g_dlss.outH};
+        g_fgRec.jitter[0] = cs.jitterSet ? cs.jx : 0.f;
+        g_fgRec.jitter[1] = cs.jitterSet ? cs.jy : 0.f;
+        g_fgRec.reset = resetWas;
+    }
     if (verbose)
         Log("[upscale] frame %llu: %s %ux%u -> %ux%u (color %s layout %d, depth layout %d, motion %s)",
             (unsigned long long)g_frame, BackendName(backend), ci.w, ci.h, g_dlss.outW, g_dlss.outH,
@@ -7209,7 +7251,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL tf3_QueueSubmit(VkQueue queue, uint32_t su
     return r;
 }
 
-static VKAPI_ATTR VkResult VKAPI_CALL tf3_QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pInfo) {
+// Once per game frame, at its present: hotkeys, cfg reload, statistics, the frame counter. Called from
+// the present hook, or by version.dll's frame generation host (tf3dlss_FgGamePresent), which presents
+// generated frames through the layer as well.
+static void PresentBookkeeping() {
     {
         PerfScope ps(kPerfPresent);
         TLock lk(g_t);
@@ -7384,6 +7429,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL tf3_QueuePresentKHR(VkQueue queue, const V
         TLock lk(g_t);
         PerfPresent();  // perf=1: frame times, and the report every perf_seconds
     }
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL tf3_QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pInfo) {
+    if (!g_fgAttached.load(std::memory_order_acquire)) PresentBookkeeping();
     DeviceData* d = GetDevice(Key(queue));
     VkResult r;
     {
@@ -7392,6 +7441,43 @@ static VKAPI_ATTR VkResult VKAPI_CALL tf3_QueuePresentKHR(VkQueue queue, const V
     }
     return CheckLost(d, r, "vkQueuePresentKHR");
 }
+
+// ---- Frame generation bridge (proxy/fg_bridge.h) ------------------------------------------------
+TF3_EXPORT int VKAPI_CALL tf3dlss_FgAttach(uint32_t version) {
+    if (version != TF3_FG_BRIDGE_VERSION) {
+        Log("[fg] version.dll speaks bridge version %u, the layer %u: frame generation not attached", version,
+            TF3_FG_BRIDGE_VERSION);
+        return 0;
+    }
+    g_fgAttached = true;
+    Log("[fg] frame generation host attached (version.dll, Streamline)");
+    return 1;
+}
+
+TF3_EXPORT int VKAPI_CALL tf3dlss_FgGetInputs(Tf3FgInputs* out) {
+    if (!out) return 0;
+    TLock lk(g_t);
+    std::memset(out, 0, sizeof *out);
+    out->version = TF3_FG_BRIDGE_VERSION;
+    out->frame = g_frame;
+    bool have = g_fgRec.frame == g_frame && g_fgCam.frame == g_frame && g_fgRec.mvec.width && g_fgRec.mvec.height;
+    if (!have) return 1;
+    out->valid = 1;
+    out->depth = g_fgRec.depth;
+    out->mvec = g_fgRec.mvec;
+    out->hudless = g_fgRec.hudless;
+    out->mvecScale[0] = g_cfg.mvScaleX / (float)g_fgRec.mvec.width;
+    out->mvecScale[1] = g_cfg.mvScaleY / (float)g_fgRec.mvec.height;
+    out->jitter[0] = g_fgRec.jitter[0] * g_cfg.jitterSignX;  // as DLSS is told (pixels)
+    out->jitter[1] = g_fgRec.jitter[1] * g_cfg.jitterSignY;
+    out->reset = g_fgRec.reset ? 1 : 0;
+    std::memcpy(out->camera, g_fgCam.cur, sizeof out->camera);
+    out->havePrevCamera = g_fgCam.prevFrame + 1 == g_fgCam.frame ? 1 : 0;
+    if (out->havePrevCamera) std::memcpy(out->prevCamera, g_fgCam.prev, sizeof out->prevCamera);
+    return 1;
+}
+
+TF3_EXPORT void VKAPI_CALL tf3dlss_FgGamePresent(VkQueue, const VkPresentInfoKHR*) { PresentBookkeeping(); }
 
 // Only to notice a GPU crash (see ReportDeviceLost): the game usually learns of it here first.
 static VKAPI_ATTR VkResult VKAPI_CALL tf3_WaitForFences(VkDevice device, uint32_t count, const VkFence* pFences,

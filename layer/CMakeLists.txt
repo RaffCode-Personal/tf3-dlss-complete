@@ -79,7 +79,26 @@ add_custom_command(TARGET VkLayer_tf3_dlss POST_BUILD
 
 # version.dll stand-in that goes next to TransportFever3.exe and enables the layer (drop-in install).
 # Built into build\proxy, not build\bin, so it never sits next to the layer during development.
-add_library(tf3_dlss_proxy SHARED proxy/version_proxy.cpp proxy/version.def)
+# It also hosts frame generation (NVIDIA Streamline, proxy/fg_host.cpp) when the Streamline SDK is there.
+set(STREAMLINE_SDK "$ENV{USERPROFILE}/Projects/Streamline" CACHE PATH "NVIDIA Streamline SDK (2.14+), for frame generation")
+if(EXISTS "${STREAMLINE_SDK}/include/sl.h")
+  add_library(tf3_dlss_proxy SHARED proxy/version_proxy.cpp proxy/fg_host.cpp proxy/version.def)
+  target_include_directories(tf3_dlss_proxy PRIVATE "${VULKAN_SDK}/Include" "${STREAMLINE_SDK}/include")
+  target_compile_definitions(tf3_dlss_proxy PRIVATE TF3_FG_HOST=1 _CRT_SECURE_NO_WARNINGS)
+  # Streamline's runtime (sl.*.dll, nvngx_dlssg.dll, NvLowLatencyVk.dll) -> bin\streamline
+  foreach(f sl.interposer.dll sl.common.dll sl.dlss_g.dll sl.reflex.dll sl.pcl.dll nvngx_dlssg.dll NvLowLatencyVk.dll
+            nvngx_dlss.license.txt reflex.license.txt)
+    if(EXISTS "${STREAMLINE_SDK}/bin/x64/${f}")
+      add_custom_command(TARGET tf3_dlss_proxy POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/bin/streamline"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${STREAMLINE_SDK}/bin/x64/${f}" "${CMAKE_BINARY_DIR}/bin/streamline/${f}")
+    endif()
+  endforeach()
+  message(STATUS "Frame generation: Streamline SDK at ${STREAMLINE_SDK}")
+else()
+  add_library(tf3_dlss_proxy SHARED proxy/version_proxy.cpp proxy/version.def)
+  message(STATUS "Frame generation: no Streamline SDK at ${STREAMLINE_SDK} (set -DSTREAMLINE_SDK=...); built without it")
+endif()
 target_compile_definitions(tf3_dlss_proxy PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
 set_target_properties(tf3_dlss_proxy PROPERTIES
   OUTPUT_NAME version

@@ -13,6 +13,12 @@
 #include <cstdint>
 #include <cwchar>
 
+#ifdef TF3_FG_HOST
+namespace fghost {
+void Install(HMODULE self);  // fg_host.cpp: frame generation through Streamline (frame_generation=1)
+}
+#endif
+
 namespace {
 
 bool EnvContains(const wchar_t* name, const wchar_t* value) {
@@ -125,6 +131,11 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(self);
         EnableLayer(self);  // kernel32 calls only: safe under the loader lock
+#ifdef TF3_FG_HOST
+        wchar_t dis[8] = {};
+        bool disabled = GetEnvironmentVariableW(L"TF3_DLSS_DISABLE", dis, 8) && dis[0] == L'1';
+        if (!disabled && IsGame()) fghost::Install(self);  // patches the game's GetProcAddress import
+#endif
     }
     return TRUE;
 }

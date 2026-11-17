@@ -1,6 +1,8 @@
 # Builds the layer into ..\build\bin (VkLayer_tf3_dlss.dll + .json).
 #   -DlssSdk <folder>  NVIDIA DLSS SDK (default: %USERPROFILE%\Projects\DLSS, set in CMakeLists.txt)
-param([string]$DlssSdk)
+#   -StreamlineSdk <folder>  NVIDIA Streamline SDK 2.14+, for frame generation in version.dll
+#                      (default: %USERPROFILE%\Projects\Streamline; built without frame generation if missing)
+param([string]$DlssSdk, [string]$StreamlineSdk)
 $ErrorActionPreference = 'Stop'
 $root   = Split-Path -Parent $PSScriptRoot
 $src    = Join-Path $root 'layer'
@@ -18,6 +20,7 @@ if (-not (Test-Path $vcvars)) {
 if (-not (Test-Path $vcvars)) { throw "vcvars64.bat not found at $vcvars" }
 
 $sdkArg = if ($DlssSdk) { "-DDLSS_SDK=`"$DlssSdk`"" } else { '' }
+if ($StreamlineSdk) { $sdkArg += " -DSTREAMLINE_SDK=`"$StreamlineSdk`"" }
 cmd /s /c "`"$vcvars`" >nul && cmake -S `"$src`" -B `"$build`" -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo $sdkArg && cmake --build `"$build`""
 if ($LASTEXITCODE -ne 0) { throw "Build failed (exit $LASTEXITCODE)" }
 
