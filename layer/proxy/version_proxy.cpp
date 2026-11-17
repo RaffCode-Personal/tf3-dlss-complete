@@ -67,6 +67,13 @@ void EnableLayer(HMODULE self) {
     lstrcpynW(bin, dir, MAX_PATH);
     lstrcatW(bin, L"\\TF3-DLSS\\bin");
     if (GetFileAttributesW(bin) == INVALID_FILE_ATTRIBUTES) return;  // mod folder missing: do nothing
+    // Troubleshooting: TF3-DLSS\loader_debug.txt present -> the Vulkan loader reports what it does
+    // (layers it finds, loads or rejects) to the debug output (DebugView, or scripts\loader_debug.ps1).
+    wchar_t marker[MAX_PATH + 64] = {};
+    lstrcpynW(marker, dir, MAX_PATH);
+    lstrcatW(marker, L"\\TF3-DLSS\\loader_debug.txt");
+    if (GetFileAttributesW(marker) != INVALID_FILE_ATTRIBUTES)
+        SetEnvironmentVariableW(L"VK_LOADER_DEBUG", L"error,warn,info,layer,driver");
     AppendEnv(L"VK_ADD_LAYER_PATH", bin);
     AppendEnv(L"VK_INSTANCE_LAYERS", L"VK_LAYER_TF3_dlss");       // older loaders
     AppendEnv(L"VK_LOADER_LAYERS_ENABLE", L"VK_LAYER_TF3_dlss");  // newer loaders
