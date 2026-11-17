@@ -34,6 +34,8 @@ $sl = Join-Path $bin 'streamline'
 if (Test-Path (Join-Path $sl 'sl.interposer.dll')) {
     New-Item -ItemType Directory -Force (Join-Path $out 'bin\streamline') | Out-Null
     Copy-Item (Join-Path $sl '*.dll'), (Join-Path $sl '*.txt') (Join-Path $out 'bin\streamline')
+    # DLSS-G is loaded by NGX from the layer's folder (see layer\CMakeLists.txt)
+    if (Test-Path (Join-Path $bin 'nvngx_dlssg.dll')) { Copy-Item (Join-Path $bin 'nvngx_dlssg.dll') (Join-Path $out 'bin') }
 }
 Copy-Item $proxy $rel
 Copy-Item (Join-Path $pkg 'licenses\*') (Join-Path $out 'licenses')

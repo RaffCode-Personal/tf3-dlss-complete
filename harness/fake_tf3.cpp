@@ -1183,6 +1183,15 @@ int main(int argc, char** argv) {
         VKC(vkAcquireNextImageKHR(g.dev, g.swapchain, UINT64_MAX, acquired[slot], VK_NULL_HANDLE, &img));
         VKC(vkResetFences(g.dev, 1, &fence[slot]));
 
+        // The game destroys render targets now and then while frames are in flight; the layer then
+        // drops its descriptor sets of game views without waiting for the GPU (deferred destruction).
+        if (f == 100 || f == 180) {
+            Image t = MakeImage(g.render.width, g.render.height, kHdr, kTarget, VK_IMAGE_ASPECT_COLOR_BIT);
+            vkDestroyImageView(g.dev, t.view, nullptr);
+            vkDestroyImage(g.dev, t.image, nullptr);
+            vkFreeMemory(g.dev, t.mem, nullptr);
+        }
+
         // this frame's camera and instance data, written before recording (as the game does)
         ViewUbo v{};
         Mat4 view = Translate(-CamX(f), -CamY(f), 0.f);

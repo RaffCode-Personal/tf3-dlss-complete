@@ -94,6 +94,12 @@ if(EXISTS "${STREAMLINE_SDK}/include/sl.h")
         COMMAND ${CMAKE_COMMAND} -E copy_if_different "${STREAMLINE_SDK}/bin/x64/${f}" "${CMAKE_BINARY_DIR}/bin/streamline/${f}")
     endif()
   endforeach()
+  # NGX looks for its feature DLLs in the folder the layer gave it (bin, for DLSS) and is shared by the
+  # whole process, so DLSS-G must be found there too, next to nvngx_dlss.dll.
+  if(EXISTS "${STREAMLINE_SDK}/bin/x64/nvngx_dlssg.dll")
+    add_custom_command(TARGET tf3_dlss_proxy POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different "${STREAMLINE_SDK}/bin/x64/nvngx_dlssg.dll" "${CMAKE_BINARY_DIR}/bin/nvngx_dlssg.dll")
+  endif()
   message(STATUS "Frame generation: Streamline SDK at ${STREAMLINE_SDK}")
 else()
   add_library(tf3_dlss_proxy SHARED proxy/version_proxy.cpp proxy/version.def)

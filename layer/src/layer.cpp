@@ -32,6 +32,7 @@
 
 #include "nvsdk_ngx_vk.h"
 #include "obj_match.h"
+#include "hang_watch.h"
 #include "../proxy/fg_bridge.h"
 #include "nvsdk_ngx_helpers_vk.h"
 
@@ -54,10 +55,12 @@
 #include <cwchar>
 #include <cwctype>
 #include <filesystem>
+#include <functional>
 #include <fstream>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <optional>
 #include <set>
 #include <shared_mutex>
@@ -507,6 +510,7 @@ struct InstanceData {
     X(DestroyFramebuffer)          \
     X(CmdCopyImage)                \
     X(ResetDescriptorPool)         \
+    X(DestroyDescriptorPool)       \
     X(DestroyImageView)            \
     X(CreateQueryPool)             \
     X(DestroyQueryPool)            \
@@ -839,19 +843,37 @@ struct PerfScope {
     PerfScope& operator=(const PerfScope&) = delete;
 };
 
+uint32_t CurrentThreadId() {
+#ifdef _WIN32
+    return (uint32_t)GetCurrentThreadId();
+#else
+    return (uint32_t)std::hash<std::thread::id>{}(std::this_thread::get_id());
+#endif
+}
+// Frame generation is hosted by version.dll (Streamline); it does the once-per-frame present work.
+std::atomic<bool> g_fgAttached{false};
+// Which thread holds g_t (0: none), for the hang watchdog's report.
+std::atomic<uint32_t> g_tOwner{0};
+thread_local int t_tDepth = 0;
+
 // Holds g_t. With perf=1 it also counts the times a thread had to wait for another one.
 struct TLock {
     std::recursive_mutex& m;
     explicit TLock(std::recursive_mutex& mu) : m(mu) {
-        if (m.try_lock()) return;
-        uint64_t t0 = g_cfg.perf ? __rdtsc() : 0;
-        m.lock();
-        if (t0) {
-            g_perf.lockWaits.fetch_add(1, std::memory_order_relaxed);
-            g_perf.lockWaitTicks.fetch_add(__rdtsc() - t0, std::memory_order_relaxed);
+        if (!m.try_lock()) {
+            uint64_t t0 = g_cfg.perf ? __rdtsc() : 0;
+            m.lock();
+            if (t0) {
+                g_perf.lockWaits.fetch_add(1, std::memory_order_relaxed);
+                g_perf.lockWaitTicks.fetch_add(__rdtsc() - t0, std::memory_order_relaxed);
+            }
         }
+        if (&m == &g_t && t_tDepth++ == 0) g_tOwner.store(CurrentThreadId(), std::memory_order_relaxed);
     }
-    ~TLock() { m.unlock(); }
+    ~TLock() {
+        if (&m == &g_t && --t_tDepth == 0) g_tOwner.store(0, std::memory_order_relaxed);
+        m.unlock();
+    }
     TLock(const TLock&) = delete;
     TLock& operator=(const TLock&) = delete;
 };
@@ -883,9 +905,32 @@ char* RefData(VkBuffer buf, VkDeviceSize off, VkDeviceSize len);
 // and WaitIdle holds it exclusively. Never taken together with g_t in the other order: the hooks
 // release it before they take g_t again.
 std::shared_mutex g_queueSync;
-void WaitIdle(DeviceData* d) {
+std::atomic<int> g_queueShared{0};          // driver queue calls in flight (hang report)
+std::atomic<uint32_t> g_queueExclusive{0};  // thread in WaitIdle (hang report)
+struct QueueShared {
+    QueueShared() {
+        g_queueSync.lock_shared();
+        g_queueShared.fetch_add(1, std::memory_order_relaxed);
+    }
+    ~QueueShared() {
+        g_queueShared.fetch_sub(1, std::memory_order_relaxed);
+        g_queueSync.unlock_shared();
+    }
+    QueueShared(const QueueShared&) = delete;
+    QueueShared& operator=(const QueueShared&) = delete;
+};
+// Waits for the whole GPU. Avoid it while the game runs: with frame generation on, Streamline's own
+// threads submit and present through this layer, and its GPU work can wait on semaphores that only
+// those threads signal later, so a device-wide wait (holding every queue, and usually g_t) can wait
+// forever. Objects the GPU may still use are retired instead (Retire, below). What's left: device
+// destruction, and settings the frame-generation setup doesn't use (debug views, FSR, the overlay).
+void WaitIdle(DeviceData* d, const char* why) {
+    Log("[sync] waiting for the GPU to finish (%s)%s", why,
+        g_fgAttached.load(std::memory_order_relaxed) ? " with frame generation on" : "");
     std::unique_lock<std::shared_mutex> ql(g_queueSync);
+    g_queueExclusive.store(CurrentThreadId(), std::memory_order_relaxed);
     d->DeviceWaitIdle(d->device);
+    g_queueExclusive.store(0, std::memory_order_relaxed);
 }
 std::unordered_map<VkCommandBuffer, CmdState> g_cmd;  // entries are never erased, so pointers to them stay valid
 
@@ -966,9 +1011,73 @@ uint32_t g_sceneRenderW = 0;  // width of the scene depth buffer = render width
 
 uint64_t g_frame = 0;
 uint64_t g_firstFsrFrame = 0;
+
+// ---- Deferred destruction --------------------------------------------------------------------
+// Objects the GPU may still be using (descriptor pools whose sets were bound in recent frames, a
+// framebuffer, a DLSS feature) are destroyed kRetireFrames game frames later, at present, instead of
+// waiting for the GPU (see WaitIdle). The game keeps at most a few frames in flight, frame generation
+// one or two more. Caller holds g_t.
+constexpr uint64_t kRetireFrames = 8;
+struct Retired {
+    uint64_t frame;
+    std::function<void(DeviceData*)> destroy;
+};
+std::vector<Retired> g_retired;
+void Retire(std::function<void(DeviceData*)> destroy) { g_retired.push_back({g_frame, std::move(destroy)}); }
+// all = true at device destruction (after a wait), else only what is old enough.
+void RunRetired(DeviceData* d, bool all) {
+    if (!d || g_retired.empty()) return;
+    size_t keep = 0;
+    for (size_t i = 0; i < g_retired.size(); ++i) {
+        if (all || g_retired[i].frame + kRetireFrames <= g_frame) g_retired[i].destroy(d);
+        else g_retired[keep++] = std::move(g_retired[i]);
+    }
+    g_retired.resize(keep);
+}
+
+// Our descriptor pools remember how they were made, so RenewPool can swap a pool for a fresh one and
+// retire the old one (with every set in it) instead of waiting for the GPU and resetting it.
+struct PoolSpec {
+    VkDescriptorPoolCreateFlags flags = 0;
+    uint32_t maxSets = 0;
+    std::vector<VkDescriptorPoolSize> sizes;
+};
+std::unordered_map<VkDescriptorPool, PoolSpec> g_poolSpecs;
+VkResult CreatePool(DeviceData* d, const VkDescriptorPoolCreateInfo* pi, VkDescriptorPool* pool) {
+    VkResult r = d->CreateDescriptorPool(d->device, pi, nullptr, pool);
+    if (r == VK_SUCCESS)
+        g_poolSpecs[*pool] = {pi->flags, pi->maxSets,
+                              std::vector<VkDescriptorPoolSize>(pi->pPoolSizes, pi->pPoolSizes + pi->poolSizeCount)};
+    return r;
+}
+// The sets allocated from `pool` must not be used for new work after this.
+void RenewPool(DeviceData* d, VkDescriptorPool& pool) {
+    if (!pool) return;
+    auto it = g_poolSpecs.find(pool);
+    if (it == g_poolSpecs.end()) {  // not made by CreatePool (can't happen): the old way
+        WaitIdle(d, "descriptor pool reset");
+        d->ResetDescriptorPool(d->device, pool, 0);
+        return;
+    }
+    PoolSpec spec = it->second;
+    VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    pi.flags = spec.flags;
+    pi.maxSets = spec.maxSets;
+    pi.poolSizeCount = (uint32_t)spec.sizes.size();
+    pi.pPoolSizes = spec.sizes.data();
+    VkDescriptorPool fresh = VK_NULL_HANDLE;
+    if (CreatePool(d, &pi, &fresh) != VK_SUCCESS) {
+        WaitIdle(d, "out of memory for a new descriptor pool");
+        d->ResetDescriptorPool(d->device, pool, 0);
+        return;
+    }
+    VkDescriptorPool old = pool;
+    g_poolSpecs.erase(old);
+    Retire([old](DeviceData* dd) { dd->DestroyDescriptorPool(dd->device, old, nullptr); });
+    pool = fresh;
+}
 // Frame generation (version.dll hosts it with Streamline, see proxy/fg_bridge.h): what this frame
 // gives it, recorded when the frame is upscaled, and the camera of this and the previous frame.
-std::atomic<bool> g_fgAttached{false};  // version.dll does the once-per-frame present work
 struct FgRecord {
     uint64_t frame = UINT64_MAX;
     Tf3FgImage depth{}, mvec{}, hudless{};
@@ -1654,10 +1763,12 @@ bool CreateBuffer(DeviceData* d, VkDeviceSize size, VkBufferUsageFlags usage, Vk
 }
 
 // A descriptor set per image view from a small cache. Returns the cached set, or a new one with
-// `isNew` set so the caller fills it. When the pool is full the oldest is reused after a GPU wait
-// (only if the game cycles through more views than the pool holds).
+// `isNew` set so the caller fills it. When the pool is full (only if the game cycles through more
+// views than the pool holds) every cache starts over with fresh pools (InvalidateViewCaches), or,
+// while none of the sets was used yet, the oldest is reused.
+void InvalidateViewCaches(DeviceData* d);
 VkDescriptorSet CachedSetRaw(DeviceData* d, std::vector<std::pair<VkImageView, VkDescriptorSet>>& cache,
-                             VkImageView view, VkDescriptorPool pool, VkDescriptorSetLayout layout, bool used,
+                             VkImageView view, VkDescriptorPool& pool, VkDescriptorSetLayout layout, bool used,
                              bool& isNew) {
     isNew = false;
     for (auto& e : cache)
@@ -1669,10 +1780,16 @@ VkDescriptorSet CachedSetRaw(DeviceData* d, std::vector<std::pair<VkImageView, V
     ai.pSetLayouts = &layout;
     if (d->AllocateDescriptorSets(d->device, &ai, &set) != VK_SUCCESS) {
         if (cache.empty()) return VK_NULL_HANDLE;
-        if (used) WaitIdle(d);
-        set = cache.front().second;
-        cache.erase(cache.begin());
-        Log("[dlss] more than %zu views in rotation; reusing a descriptor set", cache.size() + 1);
+        Log("[dlss] more than %zu views in rotation; %s", cache.size(),
+            used ? "starting over with fresh descriptor pools" : "reusing a descriptor set");
+        if (used) {
+            InvalidateViewCaches(d);  // clears `cache` and replaces `pool`
+            ai.descriptorPool = pool;
+            if (d->AllocateDescriptorSets(d->device, &ai, &set) != VK_SUCCESS) return VK_NULL_HANDLE;
+        } else {
+            set = cache.front().second;
+            cache.erase(cache.begin());
+        }
     }
     cache.push_back({view, set});
     isNew = true;
@@ -1700,7 +1817,7 @@ void WriteMvSet(DeviceData* d, VkDescriptorSet set, VkImageView depthView) {
 }
 
 VkDescriptorSet CachedSet(DeviceData* d, std::vector<std::pair<VkImageView, VkDescriptorSet>>& cache,
-                          VkImageView view, VkDescriptorPool pool, VkDescriptorSetLayout layout, bool used,
+                          VkImageView view, VkDescriptorPool& pool, VkDescriptorSetLayout layout, bool used,
                           VkDescriptorSet /*current*/) {
     bool isNew = false;
     VkDescriptorSet set = CachedSetRaw(d, cache, view, pool, layout, used, isNew);
@@ -1712,10 +1829,10 @@ VkDescriptorSet CachedSet(DeviceData* d, std::vector<std::pair<VkImageView, VkDe
 // DLSS input colour for the debug view). Called when the game destroys render targets (resolution
 // change): the sets get rebuilt from the new images on the next frame. Caller holds g_t.
 void InvalidateViewCaches(DeviceData* d) {
-    WaitIdle(d);  // rare (resize); nothing may still use the sets
-    if (g_dlss.mvPool) d->ResetDescriptorPool(d->device, g_dlss.mvPool, 0);
-    if (g_dlss.objPool) d->ResetDescriptorPool(d->device, g_dlss.objPool, 0);
-    if (g_dlss.dbgPool) d->ResetDescriptorPool(d->device, g_dlss.dbgPool, 0);
+    // Frames in flight may still use the sets: swap in fresh pools, destroy the old ones later.
+    RenewPool(d, g_dlss.mvPool);
+    RenewPool(d, g_dlss.objPool);
+    RenewPool(d, g_dlss.dbgPool);
     g_dlss.mvSets.clear();
     g_dlss.objSets.clear();
     g_dlss.dbgSets.clear();
@@ -1723,9 +1840,9 @@ void InvalidateViewCaches(DeviceData* d) {
     g_dlss.mvDepthView = g_dlss.objDepthView = VK_NULL_HANDLE;
     g_dlss.mvSetUsed = g_dlss.objSetUsed = g_dlss.dbgSetUsed = false;
     g_dlss.dbgBoundMv = VK_NULL_HANDLE;  // forces the debug view to rebuild its sets too
-    if (g_dlss.tstPool) d->ResetDescriptorPool(d->device, g_dlss.tstPool, 0);
+    RenewPool(d, g_dlss.tstPool);
     g_dlss.tstSets.clear();
-    if (g_dlss.contourSrcPool) d->ResetDescriptorPool(d->device, g_dlss.contourSrcPool, 0);
+    RenewPool(d, g_dlss.contourSrcPool);
     g_dlss.contourSrcSets.clear();
     g_dlss.tstSetUsed = false;
 }
@@ -1753,7 +1870,7 @@ bool CreateMvResources(DeviceData* d, uint32_t w, uint32_t h) {
         cpi.maxSets = 16;
         cpi.poolSizeCount = 1;
         cpi.pPoolSizes = &cs;
-        if (d->CreateDescriptorPool(d->device, &cpi, nullptr, &g_dlss.contourSrcPool) != VK_SUCCESS) return false;
+        if (CreatePool(d, &cpi, &g_dlss.contourSrcPool) != VK_SUCCESS) return false;
         VkDescriptorSetLayout setLayouts[2] = {g_dlss.mvSetLayout, g_dlss.contourSrcLayout};
         VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
         pli.setLayoutCount = 2;
@@ -1781,7 +1898,7 @@ bool CreateMvResources(DeviceData* d, uint32_t w, uint32_t h) {
         pi.maxSets = 8;
         pi.poolSizeCount = 4;
         pi.pPoolSizes = sizes;
-        if (d->CreateDescriptorPool(d->device, &pi, nullptr, &g_dlss.mvPool) != VK_SUCCESS) return false;
+        if (CreatePool(d, &pi, &g_dlss.mvPool) != VK_SUCCESS) return false;
         VkSamplerCreateInfo smp{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
         smp.magFilter = smp.minFilter = VK_FILTER_NEAREST;
         smp.addressModeU = smp.addressModeV = smp.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
@@ -1898,7 +2015,7 @@ bool EnsureDebugResources(DeviceData* d, VkImageView colorView) {
         pi.maxSets = 8;
         pi.poolSizeCount = 3;
         pi.pPoolSizes = sizes;
-        if (d->CreateDescriptorPool(d->device, &pi, nullptr, &g_dlss.dbgPool) != VK_SUCCESS) return false;
+        if (CreatePool(d, &pi, &g_dlss.dbgPool) != VK_SUCCESS) return false;
         VkSamplerCreateInfo smp{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
         smp.magFilter = smp.minFilter = VK_FILTER_NEAREST;
         smp.addressModeU = smp.addressModeV = smp.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
@@ -1910,7 +2027,7 @@ bool EnsureDebugResources(DeviceData* d, VkImageView colorView) {
     if (g_dlss.dbgBoundMv != g_dlss.mvView || g_dlss.dbgBoundCamBuf != g_dlss.mvBuffer ||
         g_dlss.dbgBoundView != g_dlss.outView) {
         if (!g_dlss.dbgSets.empty()) {
-            if (g_dlss.dbgSetUsed) WaitIdle(d);
+            if (g_dlss.dbgSetUsed) WaitIdle(d, "debug view: new images");
             for (auto& e : g_dlss.dbgSets) e.first = VK_NULL_HANDLE;  // force a rewrite below
         }
         g_dlss.dbgBoundMv = g_dlss.mvView;
@@ -2439,8 +2556,8 @@ bool EnsureDlssFeature(DeviceData* d, VkCommandBuffer cb) {
         return true;
     if (g_dlss.handle) {
         Log("[dlss] size or preset changed, recreating feature");
-        WaitIdle(d);
-        NVSDK_NGX_VULKAN_ReleaseFeature(g_dlss.handle);
+        NVSDK_NGX_Handle* old = g_dlss.handle;  // frames in flight may still run it: released later
+        Retire([old](DeviceData*) { NVSDK_NGX_VULKAN_ReleaseFeature(old); });
         g_dlss.handle = nullptr;
     }
     {
@@ -2530,7 +2647,7 @@ bool EnsureSharpen(DeviceData* d) {
         pi.maxSets = 1;
         pi.poolSizeCount = 2;
         pi.pPoolSizes = sizes;
-        if (d->CreateDescriptorPool(d->device, &pi, nullptr, &g_dlss.shpPool) != VK_SUCCESS) return false;
+        if (CreatePool(d, &pi, &g_dlss.shpPool) != VK_SUCCESS) return false;
         VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
         ai.descriptorPool = g_dlss.shpPool;
         ai.descriptorSetCount = 1;
@@ -2540,7 +2657,19 @@ bool EnsureSharpen(DeviceData* d) {
         Log("[sharpen] sharpening pass ready");
     }
     if (g_dlss.shpBoundOut != g_dlss.outView) {  // output size changed (rare): new temporary image
-        if (g_dlss.shpSetUsed) WaitIdle(d);
+        if (g_dlss.shpSetUsed) {  // frames in flight may still use the set: a new one from a fresh pool
+            RenewPool(d, g_dlss.shpPool);
+            VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+            ai.descriptorPool = g_dlss.shpPool;
+            ai.descriptorSetCount = 1;
+            ai.pSetLayouts = &g_dlss.shpSetLayout;
+            if (d->AllocateDescriptorSets(d->device, &ai, &g_dlss.shpSet) != VK_SUCCESS) {
+                g_dlss.shpFailed = true;
+                Log("[sharpen] couldn't allocate a descriptor set; sharpening off");
+                return false;
+            }
+            g_dlss.shpSetUsed = false;
+        }
         if (!CreateOwnImage(d, g_dlss.outW, g_dlss.outH, VK_FORMAT_R8G8B8A8_UNORM,
                             VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, &g_dlss.shpImage,
                             &g_dlss.shpView)) {
@@ -2674,7 +2803,7 @@ bool EnsureObjResources(DeviceData* d) {
     pi.maxSets = 8;
     pi.poolSizeCount = 2;
     pi.pPoolSizes = sizes;
-    if (d->CreateDescriptorPool(d->device, &pi, nullptr, &g_dlss.objPool) != VK_SUCCESS) return false;
+    if (CreatePool(d, &pi, &g_dlss.objPool) != VK_SUCCESS) return false;
     VkShaderModuleCreateInfo si{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
     si.codeSize = sizeof kObjVsSpirv;
     si.pCode = kObjVsSpirv;
@@ -3128,9 +3257,9 @@ bool RecordObjectPass(DeviceData* d, VkCommandBuffer cb, CmdState& cs, VkImageVi
         g_dlss.objDepthView = depthView;
     }
     if (g_dlss.objFbView != g_dlss.mvView) {
-        if (g_dlss.objFb) {
-            WaitIdle(d);
-            d->DestroyFramebuffer(d->device, g_dlss.objFb, nullptr);
+        if (g_dlss.objFb) {  // frames in flight may still use it
+            VkFramebuffer old = g_dlss.objFb;
+            Retire([old](DeviceData* dd) { dd->DestroyFramebuffer(dd->device, old, nullptr); });
         }
         VkFramebufferCreateInfo fi{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
         fi.renderPass = g_dlss.objRenderPass;
@@ -3573,7 +3702,7 @@ bool FsrEnsure(DeviceData* d) {
     if (g_fsr.failed || !FsrLoad()) return false;
     if (g_fsr.ctx) {
         Log("[fsr] size or settings changed, recreating the context");
-        WaitIdle(d);
+        WaitIdle(d, "FSR context recreated");
         g_fsr.destroy(&g_fsr.ctx, nullptr);
         g_fsr.ctx = nullptr;
     }
@@ -3680,7 +3809,7 @@ bool RecordFsr(VkCommandBuffer cb, const CmdState& cs, const ImageInfo& ci) {
 
 void DestroyFsr(DeviceData* d) {
     if (g_fsr.ctx) {
-        WaitIdle(d);
+        WaitIdle(d, "FSR context destroyed");
         g_fsr.destroy(&g_fsr.ctx, nullptr);
         g_fsr.ctx = nullptr;
     }
@@ -4169,7 +4298,7 @@ bool EnsureOverlay(DeviceData* d) {
         Log("[overlay] info box ready");
     }
     if (g_dlss.ovBoundOut != g_dlss.outView) {  // output image recreated (size change)
-        if (g_dlss.ovSetUsed) WaitIdle(d);
+        if (g_dlss.ovSetUsed) WaitIdle(d, "info box: new output image");
         VkDescriptorImageInfo img{VK_NULL_HANDLE, g_dlss.outView, VK_IMAGE_LAYOUT_GENERAL};
         VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_dlss.ovSet, 0, 0, 1,
                                VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &img, nullptr, nullptr};
@@ -4294,7 +4423,7 @@ bool EnsureTestUpscale(DeviceData* d) {
         pi.maxSets = kTstSets;
         pi.poolSizeCount = 2;
         pi.pPoolSizes = sizes;
-        if (d->CreateDescriptorPool(d->device, &pi, nullptr, &g_dlss.tstPool) != VK_SUCCESS) return false;
+        if (CreatePool(d, &pi, &g_dlss.tstPool) != VK_SUCCESS) return false;
         VkSamplerCreateInfo smp{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
         smp.magFilter = smp.minFilter = VK_FILTER_LINEAR;
         smp.addressModeU = smp.addressModeV = smp.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
@@ -4303,8 +4432,7 @@ bool EnsureTestUpscale(DeviceData* d) {
         Log("[test] test upscaler ready (TF3_DLSS_TEST_UPSCALER=1)");
     }
     if (g_dlss.tstBoundOut != g_dlss.outView) {  // output image recreated: the sets point at the old one
-        if (g_dlss.tstSetUsed) WaitIdle(d);
-        d->ResetDescriptorPool(d->device, g_dlss.tstPool, 0);
+        RenewPool(d, g_dlss.tstPool);
         g_dlss.tstSets.clear();
         g_dlss.tstSetUsed = false;
         g_dlss.tstBoundOut = g_dlss.outView;
@@ -5644,7 +5772,8 @@ static VKAPI_ATTR void VKAPI_CALL tf3_DestroyDevice(VkDevice device, const VkAll
     {
         TLock lk(g_t);
         if (g_dlss.dev == d) {
-            WaitIdle(d);
+            WaitIdle(d, "device destroyed");
+            RunRetired(d, true);
             DestroyFsr(d);
             DestroyGpuPerf(d);
             if (g_dlss.handle) NVSDK_NGX_VULKAN_ReleaseFeature(g_dlss.handle);
@@ -7225,7 +7354,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL tf3_QueueSubmit(VkQueue queue, uint32_t su
     if (d->checkpoints) NoteQueue(queue);
     VkResult r;
     {
-        std::shared_lock<std::shared_mutex> ql(g_queueSync);
+        QueueShared ql;
         r = d->QueueSubmit(queue, submitCount, pSubmits, fence);
     }
     CheckLost(d, r, "vkQueueSubmit");
@@ -7241,7 +7370,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL tf3_QueueSubmit(VkQueue queue, uint32_t su
     }
     if ((!toWrite.empty() || !contourWrite.empty()) && r == VK_SUCCESS) {
         {
-            std::shared_lock<std::shared_mutex> ql(g_queueSync);
+            QueueShared ql;
             d->QueueWaitIdle(queue);  // recording frames only: wait so the copies are complete
         }
         TLock lk(g_t);
@@ -7254,10 +7383,27 @@ static VKAPI_ATTR VkResult VKAPI_CALL tf3_QueueSubmit(VkQueue queue, uint32_t su
 // Once per game frame, at its present: hotkeys, cfg reload, statistics, the frame counter. Called from
 // the present hook, or by version.dll's frame generation host (tf3dlss_FgGamePresent), which presents
 // generated frames through the layer as well.
+// For the hang watchdog (hang_watch.h): reads only atomics and plain words, takes no lock.
+std::string HangState() {
+    char b[320];
+    std::snprintf(b, sizeof b,
+                  "frame %llu; frame generation %s; layer lock held by thread %u; %d driver queue call(s) in "
+                  "flight; GPU wait (WaitIdle) in thread %u; %zu objects waiting for deferred destruction",
+                  (unsigned long long)g_frame, g_fgAttached.load() ? "attached" : "off", g_tOwner.load(),
+                  g_queueShared.load(), g_queueExclusive.load(), g_retired.size());
+    return b;
+}
+
 static void PresentBookkeeping() {
+#ifdef _WIN32
+    static const bool watching = (hangwatch::Start(RootDir(), HangState), true);
+    (void)watching;
+    hangwatch::Beat();
+#endif
     {
         PerfScope ps(kPerfPresent);
         TLock lk(g_t);
+        RunRetired(g_dlss.dev, false);
         {   // contour_debug: capture when it is switched on (at start or in the cfg while playing)
             static int contourDebugWas = 0;
             if (g_cfg.contourDebug && !contourDebugWas) ContourDebugStart("contour_debug=1");
@@ -7436,7 +7582,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL tf3_QueuePresentKHR(VkQueue queue, const V
     DeviceData* d = GetDevice(Key(queue));
     VkResult r;
     {
-        std::shared_lock<std::shared_mutex> ql(g_queueSync);
+        QueueShared ql;
         r = d->QueuePresentKHR(queue, pInfo);
     }
     return CheckLost(d, r, "vkQueuePresentKHR");
