@@ -555,6 +555,12 @@ VKAPI_ATTR VkResult VKAPI_CALL Hook_CreateInstance(const VkInstanceCreateInfo* c
         withLayer.ppEnabledLayerNames = layers.data();
     }
     for (uint32_t i = 0; i < withLayer.enabledLayerCount; ++i) Log("  instance layer %s", withLayer.ppEnabledLayerNames[i]);
+    for (const wchar_t* v : {L"VK_ADD_LAYER_PATH", L"VK_INSTANCE_LAYERS", L"VK_LOADER_LAYERS_ENABLE",
+                             L"VK_LOADER_LAYERS_DISABLE", L"VK_LAYER_PATH", L"VK_LOADER_DEBUG"}) {
+        wchar_t buf[2048] = {};
+        DWORD len = GetEnvironmentVariableW(v, buf, 2048);
+        Log("  at vkCreateInstance: %ls = %ls", v, len ? buf : L"(not set)");
+    }
     VkResult r = VIA_SL(CreateInstance)(&withLayer, alloc, out);
     if (r == VK_ERROR_LAYER_NOT_PRESENT && withLayer.ppEnabledLayerNames != ci->ppEnabledLayerNames) {
         Log("vkCreateInstance: the loader can't find VK_LAYER_TF3_dlss (VK_ADD_LAYER_PATH?); without it");
