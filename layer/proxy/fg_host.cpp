@@ -540,7 +540,26 @@ VKAPI_ATTR VkResult VKAPI_CALL Hook_CreateInstance(const VkInstanceCreateInfo* c
         FGH_SL_INSTANCE(X)
 #undef X
     }
-    VkResult r = VIA_SL(CreateInstance)(ci, alloc, out);
+    // Ask for our layer by name too, not only through VK_INSTANCE_LAYERS / VK_LOADER_LAYERS_ENABLE
+    // (version.dll sets them): with Streamline creating the instance, the variables alone were not
+    // always honoured. The loader finds it through VK_ADD_LAYER_PATH either way.
+    VkInstanceCreateInfo withLayer = *ci;
+    std::vector<const char*> layers(ci->ppEnabledLayerNames, ci->ppEnabledLayerNames + ci->enabledLayerCount);
+    bool asked = false;
+    for (const char* l : layers) asked |= l && strcmp(l, "VK_LAYER_TF3_dlss") == 0;
+    wchar_t dis[8] = {};
+    bool disabled = GetEnvironmentVariableW(L"TF3_DLSS_DISABLE", dis, 8) && dis[0] == L'1';
+    if (!asked && !disabled) {
+        layers.push_back("VK_LAYER_TF3_dlss");
+        withLayer.enabledLayerCount = (uint32_t)layers.size();
+        withLayer.ppEnabledLayerNames = layers.data();
+    }
+    for (uint32_t i = 0; i < withLayer.enabledLayerCount; ++i) Log("  instance layer %s", withLayer.ppEnabledLayerNames[i]);
+    VkResult r = VIA_SL(CreateInstance)(&withLayer, alloc, out);
+    if (r == VK_ERROR_LAYER_NOT_PRESENT && withLayer.ppEnabledLayerNames != ci->ppEnabledLayerNames) {
+        Log("vkCreateInstance: the loader can't find VK_LAYER_TF3_dlss (VK_ADD_LAYER_PATH?); without it");
+        r = VIA_SL(CreateInstance)(ci, alloc, out);
+    }
     if (r != VK_SUCCESS && slp.CreateInstance) {
         Log("vkCreateInstance through Streamline failed (%d); retrying without it", r);
         SlShutdown();
@@ -747,6 +766,12 @@ void Install(HMODULE self) {
     g_t0 = GetTickCount();
     g_log = _wfsopen((g_modDir + L"tf3_dlss_fg.log").c_str(), L"w", _SH_DENYNO);
     Log("frame generation host: frame_generation=1, fg_frames=%d", g_set.frames);
+    for (const wchar_t* v : {L"VK_ADD_LAYER_PATH", L"VK_INSTANCE_LAYERS", L"VK_LOADER_LAYERS_ENABLE",
+                             L"VK_LOADER_LAYERS_DISABLE", L"VK_LAYER_PATH", L"VK_LOADER_DEBUG"}) {
+        wchar_t buf[2048] = {};
+        DWORD len = GetEnvironmentVariableW(v, buf, 2048);
+        Log("  %ls = %ls", v, len ? buf : L"(not set)");
+    }
     HMODULE exe = GetModuleHandleW(nullptr);
     void* original = nullptr;
     if (PatchImport(exe, "KERNEL32.dll", "GetProcAddress", reinterpret_cast<void*>(&Hook_GetProcAddress), &original)) {
