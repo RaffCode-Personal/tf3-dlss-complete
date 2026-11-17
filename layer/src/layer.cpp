@@ -1092,6 +1092,15 @@ uint64_t g_lastViewLogFrame = UINT64_MAX;
 uint64_t g_lastBlitLogFrame = UINT64_MAX;
 uint64_t g_lastDlssFrame = UINT64_MAX;
 uint64_t g_lastSwapFrame = UINT64_MAX;
+// The last frames in brief, logged after a GPU crash: what the layer did in each (ReportDeviceLost).
+struct FrameNote {
+    uint64_t frame = UINT64_MAX;
+    bool upscaled = false, swapped = false, fgInputs = false;
+    uint32_t submits = 0, cbs = 0;
+};
+constexpr size_t kFrameNotes = 32;
+FrameNote g_frameNotes[kFrameNotes];
+std::atomic<uint32_t> g_frameSubmits{0}, g_frameCbs{0};  // this frame so far
 
 bool LogFrame(uint64_t f) {
     if (g_firstFsrFrame && f >= g_firstFsrFrame && f < g_firstFsrFrame + 3) return true;
@@ -3930,7 +3939,7 @@ void DestroyGpuPerf(DeviceData* d) {
 // top and at the bottom of its pipeline, which tells whether the GPU stopped in one of our passes or in
 // the game's work. VK_EXT_device_fault adds the driver's own description and the faulting address.
 // ---------------------------------------------------------------------------------------------
-enum CheckpointId { kCpGameCb = kGmCount, kCpCount };
+enum CheckpointId { kCpGameCb = kGmCount, kCpBlit, kCpAfterBlit, kCpCount };
 const char* const kCheckpointNames[kCpCount] = {
     "game: its FSR 1 pass",
     "TF3-DLSS: start; camera motion vectors next",
@@ -3940,6 +3949,8 @@ const char* const kCheckpointNames[kCpCount] = {
     "TF3-DLSS: sharpening done; info box / debug view next",
     "TF3-DLSS: done; the game's commands follow",
     "game: start of a command buffer",
+    "game: its final blit, reading the upscaled image (TF3-DLSS swapped the blit's input)",
+    "game: final blit done; the game's UI follows",
 };
 static_assert(kGmEnd + 1 == kCpGameCb, "a name per GpuMarkId, then the extra checkpoints");
 
@@ -4010,6 +4021,16 @@ void ReportDeviceLost(DeviceData* d, const char* where) {
         }
         Log("[gpu-crash] (if a queue's top and bottom of pipe name two different TF3-DLSS steps, the GPU stopped "
             "in the mod's work between them; if both say the game's, it stopped in the game's work)");
+        Log("[gpu-crash] the last frames (oldest first):");
+        uint64_t now = g_hot.frame.load();
+        for (uint64_t f = now >= kFrameNotes ? now - kFrameNotes + 1 : 0; f <= now; ++f) {
+            const FrameNote& n = g_frameNotes[f % kFrameNotes];
+            if (n.frame != f) continue;
+            Log("[gpu-crash]   frame %llu: upscaled %s, final blit swapped %s, frame generation inputs %s, %u submits "
+                "(%u command buffers)",
+                (unsigned long long)f, n.upscaled ? "yes" : "no", n.swapped ? "yes" : "no", n.fgInputs ? "yes" : "no",
+                n.submits, n.cbs);
+        }
     } else
         Log("[gpu-crash] no checkpoints (turn them on with gpu_crash_info=1 and restart)");
     if (d->deviceFault) {
@@ -6973,10 +6994,12 @@ static VKAPI_ATTR void VKAPI_CALL tf3_CmdEndRenderPass2KHR(VkCommandBuffer cb, c
 
 // Bind our replacement set (if any) for one draw, then put the game's set back.
 static void SwapBind(DeviceData* d, VkCommandBuffer cb, const SwapPlan& plan) {
+    Checkpoint(d, cb, kCpBlit);
     d->CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, plan.layout, plan.index, 1, &plan.set,
                              (uint32_t)plan.dyn.size(), plan.dyn.data());
 }
 static void SwapRestore(DeviceData* d, VkCommandBuffer cb, const SwapPlan& plan) {
+    Checkpoint(d, cb, kCpAfterBlit);
     PerfScope ps(kPerfDraw);
     TLock lk(g_t);
     auto& cs = CmdFor(cb);
@@ -7352,6 +7375,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL tf3_QueueSubmit(VkQueue queue, uint32_t su
     }
     DeviceData* d = GetDevice(Key(queue));
     if (d->checkpoints) NoteQueue(queue);
+    g_frameSubmits.fetch_add(1, std::memory_order_relaxed);
+    for (uint32_t s = 0; s < submitCount; ++s)
+        g_frameCbs.fetch_add(pSubmits[s].commandBufferCount, std::memory_order_relaxed);
     VkResult r;
     {
         QueueShared ql;
@@ -7568,6 +7594,29 @@ static void PresentBookkeeping() {
             Log("[frame] %llu: dlss %s, blit swapped %s", (unsigned long long)g_frame,
                 g_lastDlssFrame == g_frame ? "ran" : "did not run", g_lastSwapFrame == g_frame ? "yes" : "no");
         }
+        {
+            FrameNote n;
+            n.frame = g_frame;
+            n.upscaled = g_lastDlssFrame == g_frame;
+            n.swapped = g_lastSwapFrame == g_frame;
+            n.fgInputs = g_fgRec.frame == g_frame && g_fgCam.frame == g_frame;
+            n.submits = g_frameSubmits.exchange(0, std::memory_order_relaxed);
+            n.cbs = g_frameCbs.exchange(0, std::memory_order_relaxed);
+            // a change from the frame before (menus, loading, the game skipping its 3D frame): logged, so
+            // what happened just before a crash can be read from the log
+            static FrameNote last;
+            static int changes = 0;
+            if (last.frame != UINT64_MAX && g_statusCleared &&
+                (n.upscaled != last.upscaled || n.swapped != last.swapped || n.fgInputs != last.fgInputs) &&
+                changes < 400) {
+                ++changes;
+                Log("[frame] %llu: upscaled %s, final blit swapped %s, frame generation inputs %s (%u submits)",
+                    (unsigned long long)g_frame, n.upscaled ? "yes" : "NO", n.swapped ? "yes" : "NO",
+                    n.fgInputs ? "yes" : "NO", n.submits);
+            }
+            last = n;
+            g_frameNotes[g_frame % kFrameNotes] = n;
+        }
         ++g_frame;
         UpdateHot();
     }
@@ -7580,6 +7629,7 @@ static void PresentBookkeeping() {
 static VKAPI_ATTR VkResult VKAPI_CALL tf3_QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pInfo) {
     if (!g_fgAttached.load(std::memory_order_acquire)) PresentBookkeeping();
     DeviceData* d = GetDevice(Key(queue));
+    if (d->checkpoints) NoteQueue(queue);  // Streamline presents on its own queue
     VkResult r;
     {
         QueueShared ql;
