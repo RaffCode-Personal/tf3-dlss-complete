@@ -1,9 +1,43 @@
 # Development notes: object motion, frame generation, crash hunting (17–18 Nov 2026)
 
 Where this fork of [lucasmokwa/tf3-dlss](https://github.com/lucasmokwa/tf3-dlss) stands, what was learned
-on the way, and what is still open. Branch `work`, commits `159c62b`..`654fa3f` on top of upstream.
+on the way, and what is still open. Branch `work` on top of upstream.
 
-**State when work paused:** the game folder is vanilla again (see [Uninstalled](#uninstalled)). The last
+## Update, 18 Nov night (autonomous test session)
+
+Both open problems are fixed and verified in game (RTX 5090, 4K, 50% render scale, game MSAA 4x):
+
+- **Floaty ground: the game's depth buffer is 4x multisampled.** Neither the motion pass's `sampler2D` nor
+  a buffer copy can read a multisampled image. The raw data looked like a 2×-zoomed quarter of the scene
+  (buffer copy) or like stacked bands of a different view (shader read), so camera motion vectors were
+  wrong almost everywhere. Now the layer copies the scene depth into an R32F image (`depth_snapshot=1`,
+  `depth_snap_ms.comp`, sample 0) right before the tonemap pass. The motion pass, the object pass, DLSS
+  and frame generation all read that copy. Camera-test check (`tools/mvcap_check.py`): with the vectors
+  applied, the remaining image error now drops to the level of a still frame (pan: 6.6 → 2.4; before
+  the fix 6.6 → 5.9).
+- **Esc crash: the blit swap bound our descriptor set for draws that don't own it.** Every draw after
+  RCAS that still had RCAS's output bound got our replacement set, bound with the *blit's* pipeline layout.
+  That included UI and menu draws with other pipeline layouts. Binding a set with an incompatible layout
+  disturbs the lower sets those draws use, and the GPU then read garbage descriptors. The menu draws
+  three such pipelines. Bisected in game: `blit_swap=0` gave no crash in 3 min of Esc menus; the
+  swap as it was crashed within seconds of opening the menu. Now only a draw whose pipeline layout is the
+  one the set was bound with gets swapped (`[blit] … not its own, left alone` in the log). Result: 200+ s
+  soaks with 10 menu openings each, with and without frame generation, and no crash.
+- Also: replacement sets are dropped when the game destroys their set layout (handles get reused).
+  `version.dll` does nothing in an elevated game unless the layer is registered in HKLM, so Steam
+  launches as administrator stay vanilla.
+- **Unattended testing**: `scripts/autotest/` starts the game directly (not elevated, so no HKLM entry is
+  needed and input works), loads the last save, drives camera/Esc/camera test, and quits.
+  See its README.
+
+How to play with the mod now: the desktop shortcut "Transport Fever 3 (DLSS mod)" starts
+`TransportFever3.exe` directly (Steam must be running; the `steam_appid.txt` next to the exe stops it from
+relaunching itself through Steam). Started from the elevated Steam client the game runs vanilla, unless the
+layer is registered in HKLM (see Installing). Installed cfg: frame_generation=1, jitter=1,
+object_motion=1, skin_motion=1, debug_keys=0. The game folder has the mod installed again (build `c3c080d`
+and later); to go vanilla, move `version.dll`, `steam_appid.txt` and `TF3-DLSS\` out.
+
+**State before the night session (superseded above):** the game folder is vanilla again (see [Uninstalled](#uninstalled)). The last
 build (`654fa3f`) runs: DLSS SR works, frame generation works and was stable for minutes, people get motion
 vectors. **Two known problems remain:** the game crashes when opening the menu (Esc), and the ground still
 looked "floaty" in the last test (see [Open problems](#open-problems)).
@@ -120,9 +154,12 @@ Camera-test recordings (Ctrl+Shift+T, frame generation off, before `654fa3f`) ch
   in `%USERPROFILE%\Dev\tf3-framegen-nostutter`.
 
 ## Open problems
-1. Esc crash: the GPU stops in the game's final blit with the swapped input (see above).
-2. Floaty ground: the depth fix was active but didn't help visibly. Needs a new camera-test recording.
-3. Blur at 50% scale: jitter was off by default; it is on in the test cfg. Try 67%.
+1. ~~Esc crash~~ and ~~floaty ground~~: fixed (see the update at the top).
+2. One zoom-out capture had an object motion vector of 426 px (`final` vs `cam` slightly worse): probably a
+   vehicle matched to the wrong one, or a pop-in. Worth a look with the object pass debug view.
+3. Frame generation does not yet wait on DLSS-G's inputs-processing fence before the next frame overwrites
+   the tagged inputs (`eValidUntilPresent`). It hasn't crashed, but there may be rare artefacts.
+4. `blit_copy` never applies in TF3 (the game's FSR output is render size), so it falls back to the swap.
 4. The layer's object/skin resources aren't destroyed at device teardown (validation note at harness exit).
 5. Goal still ahead: good enough motion vectors for a DLSS 5 neural rendering mod.
 

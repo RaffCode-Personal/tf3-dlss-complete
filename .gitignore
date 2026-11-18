@@ -20,3 +20,5 @@ game_shaders/
 .vscode/
 .idea/
 *.user
+
+_work/
