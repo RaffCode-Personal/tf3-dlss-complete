@@ -1397,6 +1397,7 @@ struct Dlss {
     VkPipelineLayout snapPipeLayout = VK_NULL_HANDLE;
     VkPipeline snapPipeline = VK_NULL_HANDLE;
     VkPipeline snapMsPipeline = VK_NULL_HANDLE;  // for a multisampled depth buffer (sample 0)
+    VkSampler snapSampler = VK_NULL_HANDLE;       // nearest; its own (the copy runs before the other passes exist)
     VkDescriptorPool snapPool = VK_NULL_HANDLE;
     std::vector<std::pair<VkImageView, VkDescriptorSet>> snapSets;
     bool snapSetUsed = false, snapFailed = false, snapLogged = false, snapUsedLogged = false;
@@ -7153,6 +7154,10 @@ static bool EnsureDepthSnapshot(DeviceData* d, uint32_t w, uint32_t h) {
         pi.poolSizeCount = 2;
         pi.pPoolSizes = sizes;
         if (CreatePool(d, &pi, &g_dlss.snapPool) != VK_SUCCESS) return false;
+        VkSamplerCreateInfo smp{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+        smp.magFilter = smp.minFilter = VK_FILTER_NEAREST;
+        smp.addressModeU = smp.addressModeV = smp.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        if (d->CreateSampler(d->device, &smp, nullptr, &g_dlss.snapSampler) != VK_SUCCESS) return false;
         g_dlss.snapFailed = false;
     }
     if (!g_dlss.snapImage || g_dlss.snapW != w || g_dlss.snapH != h) {
@@ -7187,7 +7192,7 @@ static bool EnsureDepthSnapshot(DeviceData* d, uint32_t w, uint32_t h) {
 // Right after a scene render pass that drew into the scene depth buffer: copy it. Caller holds g_t; no
 // render pass is active.
 static void DepthSnapshot(DeviceData* d, VkCommandBuffer cb, CmdState& cs, VkImage depth) {
-    if (!g_cfg.depthSnapshot || !g_dlss.enabled || !g_dlss.pointSampler || !depth) return;
+    if (!g_cfg.depthSnapshot || !g_dlss.enabled || !depth) return;
     const ImageInfo& di = g_images[depth];
     if (!(di.usage & VK_IMAGE_USAGE_SAMPLED_BIT)) return;
     VkImageLayout layout = CurrentLayout(cs, depth);
@@ -7200,7 +7205,7 @@ static void DepthSnapshot(DeviceData* d, VkCommandBuffer cb, CmdState& cs, VkIma
                                        g_dlss.snapSetUsed, isNew);
     if (!set) return;
     if (isNew) {
-        VkDescriptorImageInfo src{g_dlss.pointSampler, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkDescriptorImageInfo src{g_dlss.snapSampler, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         VkDescriptorImageInfo dst{VK_NULL_HANDLE, g_dlss.snapView, VK_IMAGE_LAYOUT_GENERAL};
         VkWriteDescriptorSet w[2] = {};
         w[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
