@@ -4683,7 +4683,21 @@ void RestoreGameState(DeviceData* d, VkCommandBuffer cb, CmdState& cs) {
 // Caller holds g_t.
 bool CopyIntoGameOutput(DeviceData* d, VkCommandBuffer cb, CmdState& cs);
 void RecordUpscale(DeviceData* d, VkCommandBuffer cb, CmdState& cs) {
-    if (!g_dlss.enabled || cs.dlssDone) return;
+    if (!g_dlss.enabled) return;
+    // A camera window (vehicle, station view) runs the same tonemap -> EASU -> RCAS chain at its own size. It
+    // keeps the game's FSR: the DLSS feature, its history and the motion vectors belong to the main view.
+    if (g_dlss.sceneDepth && cs.colorImage && cs.depthImage && cs.depthImage != g_dlss.sceneDepth) {
+        static std::set<VkImage> seen;
+        if (seen.size() < 32 && seen.insert(cs.depthImage).second) {
+            const ImageInfo& wc = g_images[cs.colorImage];
+            const ImageInfo& wd = g_images[cs.depthImage];
+            Log("[window] frame %llu: camera window %ux%u (depth %s %ux%u%s) keeps the game's upscaler",
+                (unsigned long long)g_frame, wc.w, wc.h, H(cs.depthImage).c_str(), wd.w, wd.h,
+                wd.samples > 1 ? ", multisampled" : "");
+        }
+        return;
+    }
+    if (cs.dlssDone) return;
     Backend backend = ChooseBackend();
     if (backend == Backend::None) return;
     bool verbose = LogFrame(g_frame);
@@ -5484,6 +5498,10 @@ SwapPlan OnDraw(DeviceData* d, CmdState& cs) {
                 auto it = g_images.find(img);
                 if (it != g_images.end() && IsDepthFormat(it->second.fmt)) cs.depthImage = img;
             }
+            // The game tonemaps every camera window too (vehicle and station views: own render pass, own depth
+            // buffer), right after the main view. Only the main camera's tonemap pass is "the" tonemap pass;
+            // otherwise composeRp flips twice per frame and the depth copy before the main one is missed.
+            if (g_dlss.sceneDepth && cs.depthImage != g_dlss.sceneDepth) return plan;
             g_dlss.composeFrame = g_frame;  // scene passes after this one (overlays) aren't copied
             if (g_dlss.composeRp != cs.rp) {
                 g_dlss.composeRp = cs.rp;
@@ -5504,6 +5522,10 @@ SwapPlan OnDraw(DeviceData* d, CmdState& cs) {
             return plan;
         }
         case Kind::FsrRcas: {
+            cs.rcasInThisPass = true;  // RecordUpscale after the pass (a camera window's is only logged there)
+            // a camera window's RCAS (its chain started at its own tonemap pass) leaves the main view's alone:
+            // the blit that shows the main view still samples the main RCAS output
+            if (g_dlss.sceneDepth && cs.depthImage && cs.depthImage != g_dlss.sceneDepth) return plan;
             auto imgs = FbImages(cs.fb);
             if (!imgs.empty()) cs.rcasOut = imgs[0];
             cs.rcasInThisPass = true;

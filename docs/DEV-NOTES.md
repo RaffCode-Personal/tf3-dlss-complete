@@ -3,6 +3,47 @@
 Where this fork of [lucasmokwa/tf3-dlss](https://github.com/lucasmokwa/tf3-dlss) stands, what was learned
 on the way, and what is still open. Branch `work` on top of upstream.
 
+## Update, 18 Nov evening: camera windows (vehicle and station views)
+
+The game draws each camera window like the main view, at its own small size: scene, tonemap (own render
+pass, own depth buffer), its own FSR 1 EASU and RCAS, right after the main view. Until now the layer took
+each window's tonemap pass for "the" tonemap pass, so it flipped between the main view's and the window's
+twice per frame (21,000 log lines in one session), and the main view's depth copy before its tonemap pass
+could be missed. Now only a tonemap pass on the scene depth buffer counts; a window's RCAS doesn't replace
+the main RCAS output the blit swap looks for; and each window is logged once (`[window] … keeps the game's
+upscaler`, with its sizes). The windows keep the game's FSR 1 for now. DLSS for them needs per-view state
+(feature, history, motion vectors, depth copy), the window camera's matrices for motion vectors, and the
+SAMPLED bit on their small depth buffers (only depth buffers ≥1000 px wide get it today). The harness draws
+such a window after the main view (`--no-cam-window` turns it off) and checks it is left alone.
+
+Frame generation is set to 3x in the installed cfg (`fg_frames=2`; Streamline reports up to 5 possible).
+
+## Update, 18 Nov: DLSS 5 neural rendering (RenoDX) runs on top of the layer
+
+RenoDX DLSS5 Generic v10.8.0 (`renodx-dlss5.addon64`, ReShade 6.8 add-on) engages in TF3: NR feature 18
+creates and evaluates on the game's Vulkan device, on the layer's DLSS output (3840x2161), with frame
+generation still on. What it took:
+
+- **ReShade on Vulkan.** RHI installed ReShade as `opengl32.dll`, which a Vulkan game never loads. The
+  global Vulkan implicit layer (`C:\ProgramData\ReShade\ReShade64.dll`) was updated to 6.8 and TF3 added to
+  `ReShadeApps.ini`; the stray `opengl32.dll` is moved out.
+- **Output geometry.** The layer's own images (DLSS output and friends) are now created through the top of
+  the Vulkan chain (`own_images_via_top=1`), so ReShade's resource tracking knows them and the add-on can
+  read the DLSS output's format and size.
+- **The culprit for NR's `0xBAD00002`: the `dlss5-bridge.addon64` that RHI installs alongside.** It is a
+  separate project's bridge (vk_mirror mode) that hooks the same NGX entry points, builds its own D3D12
+  device and NGX session, and sits in front of NR's Vulkan `CreateFeature1`. With it present every feature
+  18 create failed with NGX "platform error"; with it moved out (to
+  `tf3-dlss-archive\2026-11-18\rhi-test-moved\`) the first create succeeds and NR stays engaged (≈99.9% of
+  DLSS frames). Don't install the bridge for TF3: it is for D3D11 games.
+- The `EnableHooks=1` hint in the add-on's overlay ("Streamline setting") is only its guess when NR hasn't
+  engaged and `sl.common.dll` is loaded; it is not needed.
+- `nr_extensions=1` (adds `VK_KHR_push_descriptor` when missing) is kept but turned out not to matter
+  here: Streamline already enables it.
+- Minor, not causing anything visible: the device ends up with both `VK_KHR_buffer_device_address` (added by
+  Streamline) and `VK_EXT_buffer_device_address` (added by the layer for NGX). The spec forbids enabling
+  both; the layer should skip the EXT one when KHR is present or the device is Vulkan 1.2+.
+
 ## Update, 18 Nov night (autonomous test session)
 
 Both open problems are fixed and verified in game (RTX 5090, 4K, 50% render scale, game MSAA 4x):

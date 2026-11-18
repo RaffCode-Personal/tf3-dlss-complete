@@ -96,6 +96,7 @@ struct Options {
     uint32_t threads = 4;                  // threads recording the scene (TF3 records on several)
     uint32_t vehicles = 0;                 // --vehicles: city traffic for the object motion cost
     bool window = false, validation = false, checks = true;
+    bool camWindow = true;                 // a vehicle camera window, drawn after the main view (as in TF3)
 } g_opt;
 
 // Camera and cube positions per frame. Captures are made away from the changes of motion.
@@ -882,6 +883,7 @@ int main(int argc, char** argv) {
         else if (a == "--threads") g_opt.threads = std::max(1, std::atoi(next()));
         else if (a == "--vehicles") g_opt.vehicles = (uint32_t)std::max(0, std::atoi(next()));
         else if (a == "--window") g_opt.window = true;
+        else if (a == "--no-cam-window") g_opt.camWindow = false;
         else if (a == "--validation") g_opt.validation = true;
         else if (a == "--no-checks") g_opt.checks = false;
         else Die("unknown option %s (see the top of fake_tf3.cpp)", a.c_str());
@@ -919,6 +921,15 @@ int main(int argc, char** argv) {
     // TRANSFER_DST like the game's (usage 0x17): the layer copies the upscaled image into it (blit_copy)
     Image rcas = MakeImage(g.out.width, g.out.height, kPost, kTarget | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
     // (the depth view isn't used by the app; TF3's own depth view has both aspects)
+    // A camera window (TF3's vehicle and station views): the same chain at its own small size, with its own
+    // depth buffer and tonemap render pass, drawn after the main view's RCAS.
+    const VkExtent2D winRender{240, 136}, winOut{480, 272};
+    Image winHdr = MakeImage(winRender.width, winRender.height, kHdr, kTarget, VK_IMAGE_ASPECT_COLOR_BIT);
+    Image winLdr = MakeImage(winRender.width, winRender.height, kHdr, kTarget, VK_IMAGE_ASPECT_COLOR_BIT);
+    Image winDepth = MakeImage(winRender.width, winRender.height, g.depthFmt,
+                               VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT);
+    Image winEasu = MakeImage(winOut.width, winOut.height, kPost, kTarget, VK_IMAGE_ASPECT_COLOR_BIT);
+    Image winRcas = MakeImage(winOut.width, winOut.height, kPost, kTarget, VK_IMAGE_ASPECT_COLOR_BIT);
 
     const VkImageLayout RO = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     VkRenderPass rpScene = MakeRenderPass(kHdr, RO, true, Load::Clear);
@@ -930,6 +941,11 @@ int main(int argc, char** argv) {
     VkFramebuffer fbTonemap = MakeFramebuffer(rpTonemap, {ldr.view, depth.view}, g.render);
     VkFramebuffer fbEasu = MakeFramebuffer(rpPost, {easu.view}, g.out);
     VkFramebuffer fbRcas = MakeFramebuffer(rpPost, {rcas.view}, g.out);
+    VkRenderPass rpWinTonemap = MakeRenderPass(kHdr, RO, true, Load::KeepDepth);  // its own, as in TF3
+    VkFramebuffer fbWinScene = MakeFramebuffer(rpScene, {winHdr.view, winDepth.view}, winRender);
+    VkFramebuffer fbWinTonemap = MakeFramebuffer(rpWinTonemap, {winLdr.view, winDepth.view}, winRender);
+    VkFramebuffer fbWinEasu = MakeFramebuffer(rpPost, {winEasu.view}, winOut);
+    VkFramebuffer fbWinRcas = MakeFramebuffer(rpPost, {winRcas.view}, winOut);
     std::vector<VkFramebuffer> fbFinal;
     for (VkImageView v : g.swapViews) fbFinal.push_back(MakeFramebuffer(rpFinal, {v}, g.out));
 
@@ -954,11 +970,11 @@ int main(int argc, char** argv) {
                      plFsr = PipeLayout({dslFsr}), plUi = PipeLayout({}, 32);
 
     constexpr uint32_t kInFlight = 2, kMaterials = 16, kMatStride = 256;
-    VkDescriptorPoolSize ps[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 10},
+    VkDescriptorPoolSize ps[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 12},
                                  {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 2},
-                                 {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8}};
+                                 {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 12}};
     VkDescriptorPoolCreateInfo pci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    pci.maxSets = 10;
+    pci.maxSets = 14;
     pci.poolSizeCount = 3;
     pci.pPoolSizes = ps;
     VkDescriptorPool pool;
@@ -1000,7 +1016,8 @@ int main(int argc, char** argv) {
     }
     Buffer fsrUbo = MakeBuffer(256, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
     VkDescriptorSet matSet = alloc(dslMat), tonemapSet = alloc(dslTex), blitSet = alloc(dslTex),
-                    easuSet = alloc(dslFsr), rcasSet = alloc(dslFsr);
+                    easuSet = alloc(dslFsr), rcasSet = alloc(dslFsr), winTonemapSet = alloc(dslTex),
+                    winEasuSet = alloc(dslFsr), winRcasSet = alloc(dslFsr);
     {
         std::vector<VkWriteDescriptorSet> w;
         VkDescriptorBufferInfo vbi[kInFlight];
@@ -1023,8 +1040,9 @@ int main(int argc, char** argv) {
             w.push_back(x);
         }
         VkDescriptorBufferInfo mbi{mat.buf, 0, 16}, fbi{fsrUbo.buf, 0, 256};
-        VkDescriptorImageInfo ii[4] = {{sampler, hdr.view, RO}, {sampler, rcas.view, RO}, {sampler, ldr.view, RO},
-                                       {sampler, easu.view, RO}};
+        VkDescriptorImageInfo ii[7] = {{sampler, hdr.view, RO},    {sampler, rcas.view, RO},   {sampler, ldr.view, RO},
+                                       {sampler, easu.view, RO},   {sampler, winHdr.view, RO}, {sampler, winLdr.view, RO},
+                                       {sampler, winEasu.view, RO}};
         auto img = [&](VkDescriptorSet s, VkDescriptorImageInfo* info) {
             VkWriteDescriptorSet x{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
             x.dstSet = s;
@@ -1054,6 +1072,11 @@ int main(int argc, char** argv) {
         ubo(easuSet, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, &fbi);
         img(rcasSet, &ii[3]);
         ubo(rcasSet, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, &fbi);
+        img(winTonemapSet, &ii[4]);
+        img(winEasuSet, &ii[5]);
+        ubo(winEasuSet, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, &fbi);
+        img(winRcasSet, &ii[6]);
+        ubo(winRcasSet, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, &fbi);
         vkUpdateDescriptorSets(g.dev, (uint32_t)w.size(), w.data(), 0, nullptr);
     }
 
@@ -1370,6 +1393,26 @@ int main(int argc, char** argv) {
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, plFsr, 0, 1, &rcasSet, 0, nullptr);
         vkCmdDraw(cb, 3, 1, 0, 0);
         vkCmdEndRenderPass(cb);  // the layer records the upscaler here
+        if (g_opt.camWindow) {  // 3b. the camera window: scene (nothing in view), tonemap, EASU, RCAS
+            begin(cb, rpScene, fbWinScene, winRender);
+            vkCmdEndRenderPass(cb);
+            begin(cb, rpWinTonemap, fbWinTonemap, winRender);
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pTonemap);
+            VkDescriptorSet winSets[] = {viewSet[slot], winTonemapSet};
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, plTonemap, 0, 2, winSets, 0, nullptr);
+            vkCmdDraw(cb, 3, 1, 0, 0);
+            vkCmdEndRenderPass(cb);
+            begin(cb, rpPost, fbWinEasu, winOut);
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pEasu);
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, plFsr, 0, 1, &winEasuSet, 0, nullptr);
+            vkCmdDraw(cb, 3, 1, 0, 0);
+            vkCmdEndRenderPass(cb);
+            begin(cb, rpPost, fbWinRcas, winOut);
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pRcas);
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, plFsr, 0, 1, &winRcasSet, 0, nullptr);
+            vkCmdDraw(cb, 3, 1, 0, 0);
+            vkCmdEndRenderPass(cb);
+        }
         // 4. blit to the screen, then the UI on top
         begin(cb, rpFinal, fbFinal[img], g.out);
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pBlit);
@@ -1476,6 +1519,17 @@ int main(int argc, char** argv) {
         AddCheck("no magenta (blit swap)", magenta < npx / 1000, "%.3f%% of the last frame is magenta (the game's FSR 1 image)",
                  100.0 * magenta / npx);
         AddCheck("image has content", stddev > 20, "brightness spread %.1f (a flat image means nothing was drawn)", stddev);
+        if (g_opt.camWindow) {
+            size_t tonemaps = 0;
+            for (size_t at = 0; (at = log.find("tonemap pass: render pass", at)) != std::string::npos; ++at) ++tonemaps;
+            // until the scene depth is known (2 frames) the window's tonemap pass can be taken for the main one
+            bool win = log.find("[window]") != std::string::npos && tonemaps >= 1 && tonemaps <= 4;
+            AddCheck("camera window left alone", win,
+                     "tonemap pass learned %zu time(s) (main view only once the scene depth is known: at most 4), "
+                     "camera window %s", tonemaps,
+                     log.find("[window]") != std::string::npos ? "logged as keeping the game's upscaler"
+                                                               : "never logged");
+        }
         AddCheck("UI on top", uiLum > 200, "UI panel brightness %.0f (should be about 230)", uiLum);
         bool contour = log.find("giving it the un-jittered depth") != std::string::npos &&
                        log.find("the un-jittered depth was bound for terrain draws") != std::string::npos &&
