@@ -8,6 +8,11 @@
 //
 // No registry, nothing outside the game folder: deleting version.dll and TF3-DLSS\ uninstalls.
 // TF3_DLSS_DISABLE=1 makes it a plain pass-through.
+//
+// An elevated game (started by a Steam client that runs as administrator) is different: the Vulkan
+// loader ignores those variables there, and only finds the layer if it is registered under
+// HKLM\SOFTWARE\Khronos\Vulkan\ExplicitLayers. Without that entry this DLL stays a plain pass-through
+// in an elevated game (no frame generation host either), so the game runs as without the mod.
 #include <windows.h>
 
 #include <cstdint>
@@ -19,7 +24,39 @@ void Install(HMODULE self);  // fg_host.cpp: frame generation through Streamline
 }
 #endif
 
+#ifdef _MSC_VER
+#pragma comment(lib, "advapi32.lib")
+#endif
+
 namespace {
+
+bool ProcessElevated() {
+    HANDLE t = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &t)) return false;
+    TOKEN_ELEVATION e{};
+    DWORD n = 0;
+    bool r = GetTokenInformation(t, TokenElevation, &e, sizeof e, &n) && e.TokenIsElevated;
+    CloseHandle(t);
+    return r;
+}
+
+// The layer's manifest is registered for elevated processes (any path ending in VkLayer_tf3_dlss.json).
+bool LayerRegisteredForElevated() {
+    HKEY k = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Khronos\\Vulkan\\ExplicitLayers", 0, KEY_READ, &k) !=
+        ERROR_SUCCESS)
+        return false;
+    bool found = false;
+    for (DWORD i = 0; !found; ++i) {
+        wchar_t name[1024];
+        DWORD len = 1024;
+        if (RegEnumValueW(k, i, name, &len, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
+        CharLowerW(name);
+        found = wcsstr(name, L"vklayer_tf3_dlss.json") != nullptr;
+    }
+    RegCloseKey(k);
+    return found;
+}
 
 bool EnvContains(const wchar_t* name, const wchar_t* value) {
     wchar_t cur[4096] = {};
@@ -137,6 +174,7 @@ FORWARD(VerQueryValueW)
 BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(self);
+        if (ProcessElevated() && !LayerRegisteredForElevated()) return TRUE;  // see the top of this file
         EnableLayer(self);  // kernel32 calls only: safe under the loader lock
 #ifdef TF3_FG_HOST
         wchar_t dis[8] = {};

@@ -7230,9 +7230,9 @@ static void DepthSnapshot(DeviceData* d, VkCommandBuffer cb, CmdState& cs, VkIma
     g_dlss.snapFrame = g_frame;
     if (!g_dlss.snapLogged) {
         g_dlss.snapLogged = true;
-        Log("[depth] frame %llu: copying the scene depth (%s, %ux%u, %d sample%s) at the end of each scene pass; the "
-            "layer's passes read the copy", (unsigned long long)g_frame, H(depth).c_str(), di.w, di.h, (int)di.samples,
-            di.samples > 1 ? "s: sample 0" : "");
+        Log("[depth] frame %llu: copying the scene depth (%s, %ux%u, %d sample%s) %s; the layer's passes read the copy", (unsigned long long)g_frame, H(depth).c_str(), di.w, di.h, (int)di.samples,
+            di.samples > 1 ? "s: sample 0" : "",
+            g_dlss.composeRp ? "before the tonemap pass" : "after the main camera's scene passes");
     }
 }
 
@@ -7261,6 +7261,8 @@ static void BeginRp(VkCommandBuffer cb, const VkRenderPassBeginInfo* p) {
     }
     if (!cs.fbIsScene) cs.passDepth = VK_NULL_HANDLE;
     cs.passDraws = cs.passFullDraws = cs.passOddDraws = 0;
+    if (cs.passDepth && p->renderPass == g_dlss.composeRp && cs.passDepth == g_dlss.sceneDepth)
+        DepthSnapshot(GetDevice(Key(cb)), cb, cs, cs.passDepth);  // not inside a render pass yet
 }
 static VKAPI_ATTR void VKAPI_CALL tf3_CmdBeginRenderPass(VkCommandBuffer cb, const VkRenderPassBeginInfo* p,
                                                          VkSubpassContents c) {
@@ -7324,7 +7326,9 @@ static void AfterEndRp(DeviceData* d, VkCommandBuffer cb) {
                                 : "",
                 main ? "; main camera" : "");
         }
-        if (main && cs.passDepth == g_dlss.sceneDepth && g_dlss.composeFrame != g_frame)
+        // Until the tonemap pass is known, copy after every main-camera scene pass; after that, once,
+        // right before the tonemap pass begins (BeginRp): the scene is complete there.
+        if (main && cs.passDepth == g_dlss.sceneDepth && g_dlss.composeFrame != g_frame && !g_dlss.composeRp)
             DepthSnapshot(d, cb, cs, cs.passDepth);
     }
     cs.passDepth = VK_NULL_HANDLE;
