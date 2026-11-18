@@ -722,7 +722,9 @@ struct CmdState {
     VkRenderPass rp = VK_NULL_HANDLE;
     bool fbIsScene = false;  // current framebuffer has a full-size, non-square depth buffer (main camera)
     VkImage passDepth = VK_NULL_HANDLE;  // that depth buffer (scene passes only) ...
-    uint32_t passDraws = 0;              // ... and the draws into it in this render pass
+    uint32_t passDraws = 0;              // ... and the draws into it in this render pass:
+    uint32_t passFullDraws = 0, passOddDraws = 0;  // with a viewport covering the framebuffer, or another one
+    VkViewport passOddVp{};                        // (the last other one)
     // contour_fix: our copy of the game's set is bound at contourIdx in place of cs.sets[contourIdx]
     bool contourBound = false;
     uint32_t contourIdx = 0;
@@ -7233,7 +7235,7 @@ static void BeginRp(VkCommandBuffer cb, const VkRenderPassBeginInfo* p) {
         }
     }
     if (!cs.fbIsScene) cs.passDepth = VK_NULL_HANDLE;
-    cs.passDraws = 0;
+    cs.passDraws = cs.passFullDraws = cs.passOddDraws = 0;
 }
 static VKAPI_ATTR void VKAPI_CALL tf3_CmdBeginRenderPass(VkCommandBuffer cb, const VkRenderPassBeginInfo* p,
                                                          VkSubpassContents c) {
@@ -7280,9 +7282,25 @@ static void AfterEndRp(DeviceData* d, VkCommandBuffer cb) {
         }
     }
     if (cs.passDepth && cs.passDraws) {
-        g_dlss.sceneDepthDraws[cs.passDepth] += cs.passDraws;
-        // the scene pass just wrote it: copy it now (DepthSnapshot), not later in the frame
-        if (cs.passDepth == g_dlss.sceneDepth && g_dlss.composeFrame != g_frame) DepthSnapshot(d, cb, cs, cs.passDepth);
+        // The game draws other views into the same depth buffer too (in game: strips of side views, and a
+        // view at twice the viewport), before and after the main camera's passes. Only passes drawn with
+        // the full viewport only are the main camera's; copy the depth right after those (DepthSnapshot).
+        bool main = cs.passFullDraws > 0 && cs.passOddDraws == 0;
+        g_dlss.sceneDepthDraws[cs.passDepth] += cs.passFullDraws;
+        static int logged = 0;
+        if (logged < 40 || (LogFrame(g_frame) && logged < 400)) {
+            ++logged;
+            const VkViewport& v = cs.passOddVp;
+            Log("[depth] frame %llu: scene pass into %s: %u draws, %u with the full viewport, %u other%s%s",
+                (unsigned long long)g_frame, H(cs.passDepth).c_str(), cs.passDraws, cs.passFullDraws, cs.passOddDraws,
+                cs.passOddDraws ? (" (e.g. " + std::to_string((int)v.x) + "," + std::to_string((int)v.y) + " " +
+                                   std::to_string((int)v.width) + "x" + std::to_string((int)v.height) + ")")
+                                      .c_str()
+                                : "",
+                main ? "; main camera" : "");
+        }
+        if (main && cs.passDepth == g_dlss.sceneDepth && g_dlss.composeFrame != g_frame)
+            DepthSnapshot(d, cb, cs, cs.passDepth);
     }
     cs.passDepth = VK_NULL_HANDLE;
     if (cs.rcasInThisPass) {
@@ -7339,6 +7357,13 @@ void ApplyViewport(DeviceData* d, VkCommandBuffer cb, CmdState& cs) {
     if (cs.fbIsScene) {
         cs.sceneVp = want;
         cs.hasSceneVp = true;
+    }
+    if (cs.passDepth) {  // the main camera draws with a viewport covering the framebuffer (GL style: y flipped)
+        bool full = std::fabs(want.x) < 0.5f && std::fabs(std::fabs(want.width) - (float)cs.fbW) < 0.5f &&
+                    std::fabs(std::fabs(want.height) - (float)cs.fbH) < 0.5f &&
+                    (std::fabs(want.y) < 0.5f || std::fabs(want.y - (float)cs.fbH) < 0.5f);
+        if (full) ++cs.passFullDraws;
+        else ++cs.passOddDraws, cs.passOddVp = want;
     }
     if (JitterThisDraw(cs)) {
         float jx, jy;
