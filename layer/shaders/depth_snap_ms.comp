@@ -1,0 +1,11 @@
+#version 450
+// depth_snap.comp for a multisampled depth buffer (the game's MSAA setting): takes sample 0.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2DMS depthTex;
+layout(set = 0, binding = 1, r32f) writeonly uniform image2D snapOut;
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 s = imageSize(snapOut);
+    if (p.x >= s.x || p.y >= s.y) return;
+    imageStore(snapOut, p, vec4(texelFetch(depthTex, p, 0).r));
+}

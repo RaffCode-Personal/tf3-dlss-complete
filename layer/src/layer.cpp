@@ -605,6 +605,7 @@ struct ImageInfo {
     uint32_t w = 0, h = 0;
     VkFormat fmt = VK_FORMAT_UNDEFINED;
     VkImageUsageFlags usage = 0;
+    VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;  // the game's MSAA setting makes its depth multisampled
 };
 
 struct DescItem {
@@ -1395,6 +1396,7 @@ struct Dlss {
     VkDescriptorSetLayout snapSetLayout = VK_NULL_HANDLE;
     VkPipelineLayout snapPipeLayout = VK_NULL_HANDLE;
     VkPipeline snapPipeline = VK_NULL_HANDLE;
+    VkPipeline snapMsPipeline = VK_NULL_HANDLE;  // for a multisampled depth buffer (sample 0)
     VkDescriptorPool snapPool = VK_NULL_HANDLE;
     std::vector<std::pair<VkImageView, VkDescriptorSet>> snapSets;
     bool snapSetUsed = false, snapFailed = false, snapLogged = false, snapUsedLogged = false;
@@ -4638,6 +4640,13 @@ void RecordUpscale(DeviceData* d, VkCommandBuffer cb, CmdState& cs) {
     const bool snap = g_cfg.depthSnapshot && g_dlss.snapView && g_dlss.snapSrc == g_dlss.sceneDepth &&
                       g_dlss.snapFrame != UINT64_MAX && g_dlss.snapFrame + 1 >= g_frame && g_dlss.snapW == ci.w &&
                       g_dlss.snapH == ci.h;
+    if (!snap && di.samples > VK_SAMPLE_COUNT_1_BIT) {  // only the depth copy can read a multisampled depth buffer
+        static int logged = 0;
+        if (logged++ < 3)
+            Log("[depth] frame %llu: the game's depth buffer is multisampled (%dx MSAA) and there is no copy of it this "
+                "frame; not upscaling", (unsigned long long)g_frame, (int)di.samples);
+        return;
+    }
     if (g_cfg.depthSnapshot && !snap && verbose)
         Log("[depth] frame %llu: no depth copy this frame (copy of %s on frame %lld); reading the game's depth",
             (unsigned long long)g_frame, H(g_dlss.snapSrc).c_str(),
@@ -6616,10 +6625,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL tf3_CreateImage(VkDevice device, const VkI
         TLock lk(g_t);
         if (IsDepthFormat(info.format) && info.extent.width >= 1000 && info.extent.width != info.extent.height)
             g_sceneRenderW = info.extent.width;  // the game's render width (for the texture LOD bias)
-        g_images[*pImage] = ImageInfo{info.extent.width, info.extent.height, info.format, info.usage};
+        g_images[*pImage] = ImageInfo{info.extent.width, info.extent.height, info.format, info.usage, info.samples};
         g_layout[*pImage] = info.initialLayout;
         if (info.extent.width >= 1800 && info.arrayLayers == 1 && (info.usage & 0x30))  // render targets only
-            Log("[image] %s%s", ImageDesc(*pImage).c_str(), addedSampled ? "  (+SAMPLED)" : "");
+            Log("[image] %s%s%s", ImageDesc(*pImage).c_str(), addedSampled ? "  (+SAMPLED)" : "",
+                info.samples > 1 ? ("  " + std::to_string((int)info.samples) + "x MSAA").c_str() : "");
     }
     return r;
 }
@@ -7098,6 +7108,9 @@ static VKAPI_ATTR void VKAPI_CALL tf3_CmdPipelineBarrier(VkCommandBuffer cb, VkP
 const uint32_t kSnapSpirv[] = {
 #include "depth_snap.spv.inc"
 };
+const uint32_t kSnapMsSpirv[] = {
+#include "depth_snap_ms.spv.inc"
+};
 
 static bool EnsureDepthSnapshot(DeviceData* d, uint32_t w, uint32_t h) {
     if (g_dlss.snapFailed) return false;
@@ -7114,20 +7127,25 @@ static bool EnsureDepthSnapshot(DeviceData* d, uint32_t w, uint32_t h) {
         pli.setLayoutCount = 1;
         pli.pSetLayouts = &g_dlss.snapSetLayout;
         if (d->CreatePipelineLayout(d->device, &pli, nullptr, &g_dlss.snapPipeLayout) != VK_SUCCESS) return false;
-        VkShaderModuleCreateInfo si{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-        si.codeSize = sizeof kSnapSpirv;
-        si.pCode = kSnapSpirv;
-        VkShaderModule mod;
-        if (d->CreateShaderModule(d->device, &si, nullptr, &mod) != VK_SUCCESS) return false;
-        VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-        ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-        ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-        ci.stage.module = mod;
-        ci.stage.pName = "main";
-        ci.layout = g_dlss.snapPipeLayout;
-        VkResult r = d->CreateComputePipelines(d->device, VK_NULL_HANDLE, 1, &ci, nullptr, &g_dlss.snapPipeline);
-        d->DestroyShaderModule(d->device, mod, nullptr);
-        if (r != VK_SUCCESS) return false;
+        auto make = [&](const uint32_t* code, size_t size, VkPipeline* out) {
+            VkShaderModuleCreateInfo si{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+            si.codeSize = size;
+            si.pCode = code;
+            VkShaderModule mod;
+            if (d->CreateShaderModule(d->device, &si, nullptr, &mod) != VK_SUCCESS) return false;
+            VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+            ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+            ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+            ci.stage.module = mod;
+            ci.stage.pName = "main";
+            ci.layout = g_dlss.snapPipeLayout;
+            VkResult r = d->CreateComputePipelines(d->device, VK_NULL_HANDLE, 1, &ci, nullptr, out);
+            d->DestroyShaderModule(d->device, mod, nullptr);
+            return r == VK_SUCCESS;
+        };
+        if (!make(kSnapSpirv, sizeof kSnapSpirv, &g_dlss.snapPipeline) ||
+            !make(kSnapMsSpirv, sizeof kSnapMsSpirv, &g_dlss.snapMsPipeline))
+            return false;
         VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8},
                                         {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 8}};
         VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
@@ -7196,7 +7214,8 @@ static void DepthSnapshot(DeviceData* d, VkCommandBuffer cb, CmdState& cs, VkIma
     if (layout != RO) Barrier(d, cb, depth, aspects, layout, RO);
     // last frame's readers of the copy (motion pass, DLSS, frame generation) are done: Barrier waits for all
     Barrier(d, cb, g_dlss.snapImage, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
-    d->CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_dlss.snapPipeline);
+    const bool ms = di.samples > VK_SAMPLE_COUNT_1_BIT;
+    d->CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, ms ? g_dlss.snapMsPipeline : g_dlss.snapPipeline);
     d->CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_dlss.snapPipeLayout, 0, 1, &set, 0, nullptr);
     d->CmdDispatch(cb, (di.w + 7) / 8, (di.h + 7) / 8, 1);
     Barrier(d, cb, g_dlss.snapImage, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, RO);
@@ -7206,8 +7225,9 @@ static void DepthSnapshot(DeviceData* d, VkCommandBuffer cb, CmdState& cs, VkIma
     g_dlss.snapFrame = g_frame;
     if (!g_dlss.snapLogged) {
         g_dlss.snapLogged = true;
-        Log("[depth] frame %llu: copying the scene depth (%s, %ux%u) at the end of each scene pass; the layer's "
-            "passes read the copy", (unsigned long long)g_frame, H(depth).c_str(), di.w, di.h);
+        Log("[depth] frame %llu: copying the scene depth (%s, %ux%u, %d sample%s) at the end of each scene pass; the "
+            "layer's passes read the copy", (unsigned long long)g_frame, H(depth).c_str(), di.w, di.h, (int)di.samples,
+            di.samples > 1 ? "s: sample 0" : "");
     }
 }
 
