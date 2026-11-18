@@ -80,6 +80,7 @@
 #include <windows.h>
 #define TF3_EXPORT extern "C" __declspec(dllexport)
 #else
+#include <dlfcn.h>
 #define TF3_EXPORT extern "C" __attribute__((visibility("default")))
 #endif
 
@@ -308,6 +309,7 @@ struct Config {
     int depthSnapshot = 1;      // copy the scene depth before the tonemap pass and use that copy (DepthSnapshot)
     int blitCopy = 1;           // copy the upscaled image into the game's FSR output instead of swapping the blit's input
     int blitSwap = 1;           // 0 = leave the game's blit alone (shows the game's FSR 1 image; DLSS still runs): testing
+    int ownImagesViaTop = 1;    // create the layer's images through the top of the Vulkan chain (ReShade sees them)
 } g_cfg;
 
 std::filesystem::path g_cfgPath;
@@ -403,6 +405,7 @@ bool LoadConfig() {
         else if (k == "depth_snapshot") c.depthSnapshot = iv;
         else if (k == "blit_copy") c.blitCopy = iv;
         else if (k == "blit_swap") c.blitSwap = iv;
+        else if (k == "own_images_via_top") c.ownImagesViaTop = iv;
         else if (k == "frame_generation" || k == "fg_frames") {}  // read by version.dll (proxy/fg_host.cpp)
         else Log("[cfg] unknown setting '%s' ignored", k.c_str());
     }
@@ -1489,8 +1492,61 @@ uint32_t FindMemoryType(DeviceData* d, uint32_t typeBits, VkMemoryPropertyFlags 
     return UINT32_MAX;
 }
 
+// The top of the device's Vulkan chain, as the game calls it (through the loader). The layer's own images
+// are created there, not with the next layer's functions: layers above this one then see them too - ReShade
+// and its add-ons (the RenoDX DLSS 5 neural rendering add-on needs to know the DLSS output image's size
+// and format, which it learns when ReShade sees the image created). Our own hooks handle those calls
+// like the game's. Falls back to the next layer when the loader can't be found.
+struct TopFns {
+    VkDevice device = VK_NULL_HANDLE;
+    PFN_vkCreateImage CreateImage = nullptr;
+    PFN_vkDestroyImage DestroyImage = nullptr;
+    PFN_vkBindImageMemory BindImageMemory = nullptr;
+    PFN_vkCreateImageView CreateImageView = nullptr;
+    PFN_vkDestroyImageView DestroyImageView = nullptr;
+} g_top;
+const TopFns* Top(DeviceData* d) {
+    if (g_top.device == d->device) return g_top.CreateImage ? &g_top : nullptr;
+    g_top = TopFns{};
+    g_top.device = d->device;
+    PFN_vkGetDeviceProcAddr gdpa = nullptr;
+#ifdef _WIN32
+    if (HMODULE loader = GetModuleHandleW(L"vulkan-1.dll"))
+        gdpa = reinterpret_cast<PFN_vkGetDeviceProcAddr>(GetProcAddress(loader, "vkGetDeviceProcAddr"));
+#else
+    if (void* loader = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_NOLOAD)) {
+        gdpa = reinterpret_cast<PFN_vkGetDeviceProcAddr>(dlsym(loader, "vkGetDeviceProcAddr"));
+        dlclose(loader);
+    }
+#endif
+    if (!gdpa) {
+        Log("[image] the Vulkan loader isn't reachable: own images are created below the layers above this one");
+        return nullptr;
+    }
+#define TOP(name) g_top.name = reinterpret_cast<PFN_vk##name>(gdpa(d->device, "vk" #name))
+    TOP(CreateImage);
+    TOP(DestroyImage);
+    TOP(BindImageMemory);
+    TOP(CreateImageView);
+    TOP(DestroyImageView);
+#undef TOP
+    if (!g_top.CreateImage || !g_top.DestroyImage || !g_top.BindImageMemory || !g_top.CreateImageView ||
+        !g_top.DestroyImageView) {
+        g_top.CreateImage = nullptr;
+        return nullptr;
+    }
+    Log("[image] own images are created through the top of the Vulkan chain (layers above see them)");
+    return &g_top;
+}
+void DestroyOwnImage(DeviceData* d, VkImage img, VkImageView view) {
+    const TopFns* t = g_cfg.ownImagesViaTop ? Top(d) : nullptr;
+    if (view) (t ? t->DestroyImageView : d->DestroyImageView)(d->device, view, nullptr);
+    if (img) (t ? t->DestroyImage : d->DestroyImage)(d->device, img, nullptr);
+}
+
 bool CreateOwnImage(DeviceData* d, uint32_t w, uint32_t h, VkFormat fmt, VkImageUsageFlags usage, VkImage* img,
                     VkImageView* view) {
+    const TopFns* t = g_cfg.ownImagesViaTop ? Top(d) : nullptr;
     VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ci.imageType = VK_IMAGE_TYPE_2D;
     ci.format = fmt;
@@ -1501,7 +1557,7 @@ bool CreateOwnImage(DeviceData* d, uint32_t w, uint32_t h, VkFormat fmt, VkImage
     ci.tiling = VK_IMAGE_TILING_OPTIMAL;
     ci.usage = usage;
     ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    if (d->CreateImage(d->device, &ci, nullptr, img) != VK_SUCCESS) return false;
+    if ((t ? t->CreateImage : d->CreateImage)(d->device, &ci, nullptr, img) != VK_SUCCESS) return false;
     VkMemoryRequirements req{};
     d->GetImageMemoryRequirements(d->device, *img, &req);
     VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
@@ -1511,13 +1567,13 @@ bool CreateOwnImage(DeviceData* d, uint32_t w, uint32_t h, VkFormat fmt, VkImage
     VkDeviceMemory mem;
     if (d->AllocateMemory(d->device, &ai, nullptr, &mem) != VK_SUCCESS) return false;
     g_dlss.memories.push_back(mem);
-    if (d->BindImageMemory(d->device, *img, mem, 0) != VK_SUCCESS) return false;
+    if ((t ? t->BindImageMemory : d->BindImageMemory)(d->device, *img, mem, 0) != VK_SUCCESS) return false;
     VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     vi.image = *img;
     vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
     vi.format = fmt;
     vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    return d->CreateImageView(d->device, &vi, nullptr, view) == VK_SUCCESS;
+    return (t ? t->CreateImageView : d->CreateImageView)(d->device, &vi, nullptr, view) == VK_SUCCESS;
 }
 
 VkImageView DepthView(DeviceData* d, VkImage depth) {
@@ -5959,6 +6015,7 @@ static VKAPI_ATTR void VKAPI_CALL tf3_DestroyDevice(VkDevice device, const VkAll
                 if (g_dlss.ngxInited) NVSDK_NGX_VULKAN_Shutdown1(device);
             }
             g_dlss = Dlss{};
+            g_top = TopFns{};
         }
     }
     Log("[device] destroyed after %llu frames (last upscaled frame %lld, FSR dispatches %llu)",
@@ -7173,10 +7230,7 @@ static bool EnsureDepthSnapshot(DeviceData* d, uint32_t w, uint32_t h) {
         if (g_dlss.snapImage) {  // size changed: the old one may still be read by frames in flight
             VkImage oi = g_dlss.snapImage;
             VkImageView ov = g_dlss.snapView;
-            Retire([oi, ov](DeviceData* dd) {
-                dd->DestroyImageView(dd->device, ov, nullptr);
-                dd->DestroyImage(dd->device, oi, nullptr);
-            });
+            Retire([oi, ov](DeviceData* dd) { DestroyOwnImage(dd, oi, ov); });
             g_dlss.snapImage = VK_NULL_HANDLE;
             g_dlss.snapView = VK_NULL_HANDLE;
             RenewPool(d, g_dlss.snapPool);  // the sets point at the old image
