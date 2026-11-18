@@ -307,6 +307,7 @@ struct Config {
     int contourDebug = 0;       // 1 = save the game's contour depth next to ours (see ContourDebugCopies)
     int depthSnapshot = 1;      // copy the scene depth before the tonemap pass and use that copy (DepthSnapshot)
     int blitCopy = 1;           // copy the upscaled image into the game's FSR output instead of swapping the blit's input
+    int blitSwap = 1;           // 0 = leave the game's blit alone (shows the game's FSR 1 image; DLSS still runs): testing
 } g_cfg;
 
 std::filesystem::path g_cfgPath;
@@ -401,6 +402,7 @@ bool LoadConfig() {
         else if (k == "contour_debug") c.contourDebug = iv;
         else if (k == "depth_snapshot") c.depthSnapshot = iv;
         else if (k == "blit_copy") c.blitCopy = iv;
+        else if (k == "blit_swap") c.blitSwap = iv;
         else if (k == "frame_generation" || k == "fg_frames") {}  // read by version.dll (proxy/fg_host.cpp)
         else Log("[cfg] unknown setting '%s' ignored", k.c_str());
     }
@@ -5439,7 +5441,7 @@ SwapPlan OnDraw(DeviceData* d, CmdState& cs) {
         Log("[blit] frame %llu: pipeline %s samples RCAS output via set %d binding %d (dlss %s)",
             (unsigned long long)g_frame, H(cs.pipeline).c_str(), si, binding, cs.dlssDone ? "ready" : "not run");
     }
-    if (!cs.dlssDone || cs.blitCopied) return plan;
+    if (!cs.dlssDone || cs.blitCopied || !g_cfg.blitSwap) return plan;
     VkDescriptorSet ours = BlitSet(d, cs.sets[si].set, (uint32_t)binding);
     if (!ours || !cs.sets[si].layout) return plan;
     plan.set = ours;
