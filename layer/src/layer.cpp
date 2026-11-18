@@ -721,6 +721,8 @@ struct CmdState {
     VkFramebuffer fb = VK_NULL_HANDLE;
     VkRenderPass rp = VK_NULL_HANDLE;
     bool fbIsScene = false;  // current framebuffer has a full-size, non-square depth buffer (main camera)
+    VkImage passDepth = VK_NULL_HANDLE;  // that depth buffer (scene passes only) ...
+    uint32_t passDraws = 0;              // ... and the draws into it in this render pass
     // contour_fix: our copy of the game's set is bound at contourIdx in place of cs.sets[contourIdx]
     bool contourBound = false;
     uint32_t contourIdx = 0;
@@ -1380,6 +1382,9 @@ struct Dlss {
     std::unordered_map<VkImage, VkImageView> depthViews;  // depth-aspect views we created
     // Scene depth snapshot (DepthSnapshot, depth_snap.comp): taken right before the tonemap pass
     VkRenderPass composeRp = VK_NULL_HANDLE;  // the tonemap pass's render pass, learned from its draws
+    VkImage sceneDepth = VK_NULL_HANDLE;      // the depth buffer most scene draws go to (learned per frame)
+    uint64_t composeFrame = UINT64_MAX;       // frame of the last tonemap draw: no copies after it
+    std::unordered_map<VkImage, uint64_t> sceneDepthDraws;  // this frame: draws per scene depth buffer
     VkImage snapImage = VK_NULL_HANDLE;       // R32F, render size
     VkImageView snapView = VK_NULL_HANDLE;
     uint32_t snapW = 0, snapH = 0;
@@ -4628,7 +4633,7 @@ void RecordUpscale(DeviceData* d, VkCommandBuffer cb, CmdState& cs) {
         return;
     }
     // This frame's copy of the scene depth (DepthSnapshot), else the game's depth buffer as it is now.
-    const bool snap = g_cfg.depthSnapshot && g_dlss.snapView && g_dlss.snapSrc == cs.depthImage &&
+    const bool snap = g_cfg.depthSnapshot && g_dlss.snapView && g_dlss.snapSrc == g_dlss.sceneDepth &&
                       g_dlss.snapFrame != UINT64_MAX && g_dlss.snapFrame + 1 >= g_frame && g_dlss.snapW == ci.w &&
                       g_dlss.snapH == ci.h;
     if (g_cfg.depthSnapshot && !snap && verbose)
@@ -5405,9 +5410,10 @@ SwapPlan OnDraw(DeviceData* d, CmdState& cs) {
                 auto it = g_images.find(img);
                 if (it != g_images.end() && IsDepthFormat(it->second.fmt)) cs.depthImage = img;
             }
-            if (g_dlss.composeRp != cs.rp) {  // DepthSnapshot copies the depth before this pass from now on
+            g_dlss.composeFrame = g_frame;  // scene passes after this one (overlays) aren't copied
+            if (g_dlss.composeRp != cs.rp) {
                 g_dlss.composeRp = cs.rp;
-                Log("[depth] tonemap pass: render pass %s, depth %s", H(cs.rp).c_str(), H(cs.depthImage).c_str());
+                Log("[depth] tonemap pass: render pass %s, its depth %s", H(cs.rp).c_str(), H(cs.depthImage).c_str());
             }
             return plan;
         case Kind::FsrEasu: {  // EASU's set 0 binding 0 is the post-tonemap colour = DLSS input
@@ -6637,6 +6643,9 @@ static VKAPI_ATTR void VKAPI_CALL tf3_DestroyImage(VkDevice device, VkImage imag
         }
         if (ii != g_images.end()) g_images.erase(ii);
         g_layout.erase(image);
+        g_dlss.sceneDepthDraws.erase(image);
+        if (g_dlss.sceneDepth == image) g_dlss.sceneDepth = VK_NULL_HANDLE;  // learned again next frame
+        if (g_dlss.snapSrc == image) g_dlss.snapSrc = VK_NULL_HANDLE;
     }
     d->DestroyImage(device, image, pAllocator);
 }
@@ -7155,17 +7164,10 @@ static bool EnsureDepthSnapshot(DeviceData* d, uint32_t w, uint32_t h) {
     return true;
 }
 
-// Before the game begins a render pass: if it is the tonemap pass, copy its depth. Caller holds g_t.
-static void DepthSnapshot(DeviceData* d, VkCommandBuffer cb, CmdState& cs, const VkRenderPassBeginInfo* p) {
-    if (!g_cfg.depthSnapshot || !g_dlss.enabled || !g_dlss.composeRp || p->renderPass != g_dlss.composeRp ||
-        !g_dlss.pointSampler)
-        return;
-    VkImage depth = VK_NULL_HANDLE;
-    for (VkImage img : FbImages(p->framebuffer)) {
-        auto it = g_images.find(img);
-        if (it != g_images.end() && IsDepthFormat(it->second.fmt)) depth = img;
-    }
-    if (!depth) return;
+// Right after a scene render pass that drew into the scene depth buffer: copy it. Caller holds g_t; no
+// render pass is active.
+static void DepthSnapshot(DeviceData* d, VkCommandBuffer cb, CmdState& cs, VkImage depth) {
+    if (!g_cfg.depthSnapshot || !g_dlss.enabled || !g_dlss.pointSampler || !depth) return;
     const ImageInfo& di = g_images[depth];
     if (!(di.usage & VK_IMAGE_USAGE_SAMPLED_BIT)) return;
     VkImageLayout layout = CurrentLayout(cs, depth);
@@ -7202,8 +7204,8 @@ static void DepthSnapshot(DeviceData* d, VkCommandBuffer cb, CmdState& cs, const
     g_dlss.snapFrame = g_frame;
     if (!g_dlss.snapLogged) {
         g_dlss.snapLogged = true;
-        Log("[depth] frame %llu: copying the scene depth (%s, %ux%u) before the tonemap pass; the layer's passes "
-            "read the copy", (unsigned long long)g_frame, H(depth).c_str(), di.w, di.h);
+        Log("[depth] frame %llu: copying the scene depth (%s, %ux%u) at the end of each scene pass; the layer's "
+            "passes read the copy", (unsigned long long)g_frame, H(depth).c_str(), di.w, di.h);
     }
 }
 
@@ -7225,17 +7227,17 @@ static void BeginRp(VkCommandBuffer cb, const VkRenderPassBeginInfo* p) {
             cs.fbH = it->second.h;
         }
         if (it != g_images.end() && IsDepthFormat(it->second.fmt) && it->second.w >= 1000 &&
-            it->second.w != it->second.h)
+            it->second.w != it->second.h) {
             cs.fbIsScene = true;
+            cs.passDepth = img;
+        }
     }
+    if (!cs.fbIsScene) cs.passDepth = VK_NULL_HANDLE;
+    cs.passDraws = 0;
 }
 static VKAPI_ATTR void VKAPI_CALL tf3_CmdBeginRenderPass(VkCommandBuffer cb, const VkRenderPassBeginInfo* p,
                                                          VkSubpassContents c) {
     BeginRp(cb, p);
-    {
-        TLock lk(g_t);
-        DepthSnapshot(GetDevice(Key(cb)), cb, CmdFor(cb), p);
-    }
     DeviceData* d = GetDevice(Key(cb));
     d->CmdBeginRenderPass(cb, p, c);
     ContourSync(d, cb, CmdFor(cb));  // the scene pass started, or ended for another pass
@@ -7243,10 +7245,6 @@ static VKAPI_ATTR void VKAPI_CALL tf3_CmdBeginRenderPass(VkCommandBuffer cb, con
 static VKAPI_ATTR void VKAPI_CALL tf3_CmdBeginRenderPass2(VkCommandBuffer cb, const VkRenderPassBeginInfo* p,
                                                           const VkSubpassBeginInfo* s) {
     BeginRp(cb, p);
-    {
-        TLock lk(g_t);
-        DepthSnapshot(GetDevice(Key(cb)), cb, CmdFor(cb), p);
-    }
     DeviceData* d = GetDevice(Key(cb));
     d->CmdBeginRenderPass2(cb, p, s);
     ContourSync(d, cb, CmdFor(cb));  // the scene pass started, or ended for another pass
@@ -7254,10 +7252,6 @@ static VKAPI_ATTR void VKAPI_CALL tf3_CmdBeginRenderPass2(VkCommandBuffer cb, co
 static VKAPI_ATTR void VKAPI_CALL tf3_CmdBeginRenderPass2KHR(VkCommandBuffer cb, const VkRenderPassBeginInfo* p,
                                                              const VkSubpassBeginInfo* s) {
     BeginRp(cb, p);
-    {
-        TLock lk(g_t);
-        DepthSnapshot(GetDevice(Key(cb)), cb, CmdFor(cb), p);
-    }
     DeviceData* d = GetDevice(Key(cb));
     d->CmdBeginRenderPass2KHR(cb, p, s);
     ContourSync(d, cb, CmdFor(cb));  // the scene pass started, or ended for another pass
@@ -7285,6 +7279,12 @@ static void AfterEndRp(DeviceData* d, VkCommandBuffer cb) {
                 if (imgs[i]) SetLayout(cs, imgs[i], rp->second.finalLayouts[i]);
         }
     }
+    if (cs.passDepth && cs.passDraws) {
+        g_dlss.sceneDepthDraws[cs.passDepth] += cs.passDraws;
+        // the scene pass just wrote it: copy it now (DepthSnapshot), not later in the frame
+        if (cs.passDepth == g_dlss.sceneDepth && g_dlss.composeFrame != g_frame) DepthSnapshot(d, cb, cs, cs.passDepth);
+    }
+    cs.passDepth = VK_NULL_HANDLE;
     if (cs.rcasInThisPass) {
         cs.rcasInThisPass = false;
         PerfScope ps(kPerfUpscale);
@@ -7617,6 +7617,7 @@ bool BeforeDraw(DeviceData* d, VkCommandBuffer cb, bool indexed, uint32_t count,
                 int32_t vertexOffset, uint32_t firstInstance, SwapPlan& plan) {
     PerfScope ps(kPerfDraw);
     CmdState& cs = CmdFor(cb);
+    if (cs.passDepth) ++cs.passDraws;
     ProbeDraw(cs, indexed, count, instances, first, vertexOffset, firstInstance);
     uint64_t mesh = ObjCandidate(cs, indexed, count, instances, first, vertexOffset);
     bool skin = SkinCandidate(cs, instances);
@@ -7745,6 +7746,22 @@ static void PresentBookkeeping() {
         PerfScope ps(kPerfPresent);
         TLock lk(g_t);
         RunRetired(g_dlss.dev, false);
+        // the scene depth buffer: the one most scene draws went to this frame
+        if (!g_dlss.sceneDepthDraws.empty()) {
+            VkImage best = VK_NULL_HANDLE;
+            uint64_t most = 0;
+            for (auto& [img, n] : g_dlss.sceneDepthDraws)
+                if (n > most) most = n, best = img;
+            if (best != g_dlss.sceneDepth) {
+                static int changes = 0;
+                if (changes++ < 20)
+                    Log("[depth] frame %llu: scene depth buffer %s (%llu draws this frame; %zu depth buffers drawn to)",
+                        (unsigned long long)g_frame, H(best).c_str(), (unsigned long long)most,
+                        g_dlss.sceneDepthDraws.size());
+                g_dlss.sceneDepth = best;
+            }
+            g_dlss.sceneDepthDraws.clear();
+        }
         {   // contour_debug: capture when it is switched on (at start or in the cfg while playing)
             static int contourDebugWas = 0;
             if (g_cfg.contourDebug && !contourDebugWas) ContourDebugStart("contour_debug=1");
