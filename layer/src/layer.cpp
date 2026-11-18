@@ -469,6 +469,9 @@ struct InstanceData {
     X(MapMemory)                              \
     X(UnmapMemory)                            \
     X(CreateDescriptorSetLayout)              \
+    X(DestroyDescriptorSetLayout)             \
+    X(CreatePipelineLayout)                   \
+    X(DestroyPipelineLayout)                  \
     X(AllocateDescriptorSets)                 \
     X(UpdateDescriptorSets)                   \
     X(CreateDescriptorUpdateTemplate)         \
@@ -506,7 +509,6 @@ struct InstanceData {
     X(DeviceWaitIdle)              \
     X(CreateBuffer)                \
     X(GetBufferMemoryRequirements) \
-    X(CreatePipelineLayout)        \
     X(CreateComputePipelines)      \
     X(CmdDispatch)                 \
     X(CmdCopyBufferToImage)        \
@@ -741,6 +743,7 @@ struct CmdState {
     bool rcasInThisPass = false;
     bool dlssDone = false;
     bool blitCopied = false;  // the upscaled image was copied into RCAS's output (blit_copy): no swap needed
+    uint32_t swaps = 0;       // draws given the upscaled image in this command buffer
     // motion vectors: the matrices for this frame are uploaded at submit into ring slot mvSlot
     bool mvPending = false;
     uint32_t mvSlot = 0;
@@ -806,6 +809,7 @@ struct PipeInfo {
     bool screenPass = false;  // no depth test: a full-screen pass (not jittered by default)
     int contourSet = -1;      // the fragment shader samples colorMapDepthTex (terrain contours) here ...
     uint32_t contourBinding = 0;  // ... at this binding; -1 = it doesn't
+    VkPipelineLayout layout = VK_NULL_HANDLE;  // the pipeline's layout (the blit swap binds with it)
 };
 
 // Guards everything below. Recursive: the FSR runtime may record through the loader (and so
@@ -900,6 +904,8 @@ std::unordered_map<VkFramebuffer, std::vector<VkImageView>> g_fbViews;
 std::unordered_map<VkRenderPass, RenderPassInfo> g_renderPasses;
 std::unordered_map<VkImage, VkImageLayout> g_layout;  // last layout recorded anywhere
 std::unordered_map<VkDescriptorSetLayout, std::vector<LayoutBinding>> g_setLayouts;
+// Pipeline layouts: the set layout at each index (the blit swap checks it). Guarded by g_t.
+std::unordered_map<VkPipelineLayout, std::vector<VkDescriptorSetLayout>> g_pipeLayoutSets;
 std::unordered_set<VkDescriptorSetLayout> g_updateAfterBindLayouts;  // their sets need an update-after-bind pool
 std::unordered_map<VkDescriptorSet, VkDescriptorSetLayout> g_setLayoutOf;
 std::unordered_map<VkDescriptorSet, std::map<uint32_t, std::vector<DescItem>>> g_setContents;
@@ -5442,11 +5448,34 @@ SwapPlan OnDraw(DeviceData* d, CmdState& cs) {
             (unsigned long long)g_frame, H(cs.pipeline).c_str(), si, binding, cs.dlssDone ? "ready" : "not run");
     }
     if (!cs.dlssDone || cs.blitCopied || !g_cfg.blitSwap) return plan;
+    // Only a draw whose pipeline actually reads that set: its pipeline layout must be the one the game bound
+    // the set with. Later draws (the UI, the pause menu) still have the blit's set bound at that index
+    // without using it, under pipeline layouts of their own; binding our set there with the blit's layout
+    // disturbs the sets below it that those draws do use (Vulkan's layout compatibility rules), and the
+    // GPU then reads garbage descriptors: the crash on opening the menu.
+    VkPipelineLayout pl = cs.pipe ? cs.pipe->layout : VK_NULL_HANDLE;
+    if (!pl || pl != cs.sets[si].layout) {
+        static int skipped = 0;
+        if (skipped < 20) {
+            ++skipped;
+            Log("[blit] frame %llu: pipeline %s (layout %s) has the RCAS output bound at set %d by layout %s; not its "
+                "own, left alone", (unsigned long long)g_frame, H(cs.pipeline).c_str(), H(pl).c_str(), si,
+                H(cs.sets[si].layout).c_str());
+        }
+        return plan;
+    }
     VkDescriptorSet ours = BlitSet(d, cs.sets[si].set, (uint32_t)binding);
-    if (!ours || !cs.sets[si].layout) return plan;
+    if (!ours) return plan;
     plan.set = ours;
     plan.index = (uint32_t)si;
-    plan.layout = cs.sets[si].layout;
+    plan.layout = pl;
+    ++cs.swaps;
+    if (cs.swaps == 2) {
+        static int multi = 0;
+        if (multi++ < 10)
+            Log("[blit] frame %llu: a second draw in this command buffer gets the upscaled image (pipeline %s)",
+                (unsigned long long)g_frame, H(cs.pipeline).c_str());
+    }
     g_lastSwapFrame = g_frame;
     return plan;
 }
@@ -6480,6 +6509,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL tf3_CreateGraphicsPipelines(VkDevice devic
         if (v != g_pipeVtx.end()) info->hasVtx = true, info->vtx = v->second;
         auto st = g_pipeState.find(pPipelines[i]);
         info->screenPass = st != g_pipeState.end() && !st->second.depthTest;
+        info->layout = pInfos[i].layout;
         for (uint32_t k = 0; k < pInfos[i].stageCount; ++k)
             if (pInfos[i].pStages[k].stage == VK_SHADER_STAGE_FRAGMENT_BIT) {
                 auto c = g_moduleContour.find(pInfos[i].pStages[k].module);
@@ -6804,6 +6834,47 @@ static VKAPI_ATTR VkResult VKAPI_CALL tf3_CreateDescriptorSetLayout(VkDevice dev
             g_updateAfterBindLayouts.insert(*pLayout);
     }
     return r;
+}
+
+// The game destroys and recreates layouts now and then; a new layout can get the handle of a destroyed one.
+// Our replacement blit sets are keyed by layout, so they must go with it.
+static VKAPI_ATTR void VKAPI_CALL tf3_DestroyDescriptorSetLayout(VkDevice device, VkDescriptorSetLayout layout,
+                                                                 const VkAllocationCallbacks* pAllocator) {
+    DeviceData* d = GetDevice(Key(device));
+    if (layout) {
+        TLock lk(g_t);
+        std::unique_lock<std::shared_mutex> dl(g_descLock);
+        g_setLayouts.erase(layout);
+        g_updateAfterBindLayouts.erase(layout);
+        auto b = g_dlss.blitSets.find(layout);
+        if (b != g_dlss.blitSets.end()) {
+            Log("[blit] frame %llu: the game destroyed set layout %s; dropping our replacement set %s",
+                (unsigned long long)g_frame, H(layout).c_str(), H(b->second).c_str());
+            g_dlss.blitSets.erase(b);  // the set stays in the pool (frames in flight may use it)
+        }
+    }
+    d->DestroyDescriptorSetLayout(device, layout, pAllocator);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL tf3_CreatePipelineLayout(VkDevice device, const VkPipelineLayoutCreateInfo* pInfo,
+                                                               const VkAllocationCallbacks* pAllocator,
+                                                               VkPipelineLayout* pLayout) {
+    VkResult r = GetDevice(Key(device))->CreatePipelineLayout(device, pInfo, pAllocator, pLayout);
+    if (r == VK_SUCCESS) {
+        TLock lk(g_t);
+        g_pipeLayoutSets[*pLayout] =
+            std::vector<VkDescriptorSetLayout>(pInfo->pSetLayouts, pInfo->pSetLayouts + pInfo->setLayoutCount);
+    }
+    return r;
+}
+static VKAPI_ATTR void VKAPI_CALL tf3_DestroyPipelineLayout(VkDevice device, VkPipelineLayout layout,
+                                                            const VkAllocationCallbacks* pAllocator) {
+    DeviceData* d = GetDevice(Key(device));
+    {
+        TLock lk(g_t);
+        g_pipeLayoutSets.erase(layout);
+    }
+    d->DestroyPipelineLayout(device, layout, pAllocator);
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL tf3_AllocateDescriptorSets(VkDevice device,

@@ -57,6 +57,8 @@ with_val="VK_LAYER_TF3_dlss${validation:+:$validation}"
 # jitter=1 and object_motion=1 everywhere (both off by default for now): the checks cover the jittered path and the
 # object pass, and the cost runs stay comparable with older builds
 run checks "log_every=100\njitter=1\nobject_motion=1" "$with_val" $vopt
+# the descriptor swap at the game's blit (the game's FSR output is render size, so the copy can't be used there)
+run swap "blit_copy=0\njitter=1\nobject_motion=1" "$with_val" $vopt
 run skip_fsr "skip_game_fsr=1\njitter=1\nobject_motion=1\ncontour_debug=1" "$with_val" $vopt
 run perf "perf=1\nperf_seconds=5\njitter=1\nobject_motion=1" "VK_LAYER_TF3_dlss"
 run no_layer "" "" --no-checks
