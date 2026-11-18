@@ -310,6 +310,7 @@ struct Config {
     int blitCopy = 1;           // copy the upscaled image into the game's FSR output instead of swapping the blit's input
     int blitSwap = 1;           // 0 = leave the game's blit alone (shows the game's FSR 1 image; DLSS still runs): testing
     int ownImagesViaTop = 1;    // create the layer's images through the top of the Vulkan chain (ReShade sees them)
+    int nrExtensions = 1;       // enable device extensions DLSS 5 neural rendering add-ons need (push descriptors)
 } g_cfg;
 
 std::filesystem::path g_cfgPath;
@@ -406,6 +407,7 @@ bool LoadConfig() {
         else if (k == "blit_copy") c.blitCopy = iv;
         else if (k == "blit_swap") c.blitSwap = iv;
         else if (k == "own_images_via_top") c.ownImagesViaTop = iv;
+        else if (k == "nr_extensions") c.nrExtensions = iv;
         else if (k == "frame_generation" || k == "fg_frames") {}  // read by version.dll (proxy/fg_host.cpp)
         else Log("[cfg] unknown setting '%s' ignored", k.c_str());
     }
@@ -5879,6 +5881,16 @@ static VKAPI_ATTR VkResult VKAPI_CALL tf3_CreateDevice(VkPhysicalDevice physical
             if (!std::strcmp(dexts[i], VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME)) addedBda = true;
             if (!std::strcmp(dexts[i], VK_EXT_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME)) addedBdaExt = true;
             Log("[device] + %s (for DLSS)", dexts[i]);
+        }
+    // DLSS 5 neural rendering (NGX feature 18), which add-ons such as RenoDX's run on this device through
+    // ReShade on top of the layer's DLSS, also needs VK_KHR_push_descriptor; without it the feature
+    // fails to create (NGX "platform error"). Harmless otherwise: nothing has to use it.
+    if (wantDlss && g_cfg.nrExtensions)
+        for (const char* e : {VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME}) {
+            if (std::any_of(exts.begin(), exts.end(), [&](const char* x) { return !std::strcmp(x, e); })) continue;
+            if (!supported.count(e)) continue;
+            exts.push_back(e);
+            Log("[device] + %s (for DLSS 5 neural rendering add-ons)", e);
         }
     // buffer_device_address needs its feature switched on as well
     VkPhysicalDeviceBufferDeviceAddressFeatures bda{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES};
