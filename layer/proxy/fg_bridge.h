@@ -46,3 +46,6 @@ typedef int(VKAPI_PTR* PFN_tf3dlss_FgAttach)(uint32_t version);
 typedef int(VKAPI_PTR* PFN_tf3dlss_FgGetInputs)(Tf3FgInputs* out);
 // The layer's once-per-frame present work (frame counter, hotkeys, cfg reload, statistics).
 typedef void(VKAPI_PTR* PFN_tf3dlss_FgGamePresent)(VkQueue queue, const VkPresentInfoKHR* info);
+// Optional (newer layers): call in vkDestroyDevice before shutting Streamline down; the layer releases its
+// NGX feature, as Streamline's shutdown takes the process-wide NGX down with it.
+typedef void(VKAPI_PTR* PFN_tf3dlss_FgBeforeShutdown)();

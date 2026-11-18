@@ -869,6 +869,8 @@ uint32_t CurrentThreadId() {
 }
 // Frame generation is hosted by version.dll (Streamline); it does the once-per-frame present work.
 std::atomic<bool> g_fgAttached{false};
+// Streamline's shutdown took NGX down: no more NGX calls (tf3dlss_FgBeforeShutdown). Guarded by g_t.
+bool g_ngxGone = false;
 // Which thread holds g_t (0: none), for the hang watchdog's report.
 std::atomic<uint32_t> g_tOwner{0};
 thread_local int t_tDepth = 0;
@@ -2616,7 +2618,9 @@ bool EnsureDlssFeature(DeviceData* d, VkCommandBuffer cb) {
     if (g_dlss.handle) {
         Log("[dlss] size or preset changed, recreating feature");
         NVSDK_NGX_Handle* old = g_dlss.handle;  // frames in flight may still run it: released later
-        Retire([old](DeviceData*) { NVSDK_NGX_VULKAN_ReleaseFeature(old); });
+        Retire([old](DeviceData*) {
+            if (!g_ngxGone) NVSDK_NGX_VULKAN_ReleaseFeature(old);
+        });
         g_dlss.handle = nullptr;
     }
     {
@@ -5946,9 +5950,14 @@ static VKAPI_ATTR void VKAPI_CALL tf3_DestroyDevice(VkDevice device, const VkAll
             RunRetired(d, true);
             DestroyFsr(d);
             DestroyGpuPerf(d);
-            if (g_dlss.handle) NVSDK_NGX_VULKAN_ReleaseFeature(g_dlss.handle);
-            if (g_dlss.params) NVSDK_NGX_VULKAN_DestroyParameters(g_dlss.params);
-            if (g_dlss.ngxInited) NVSDK_NGX_VULKAN_Shutdown1(device);
+            // With frame generation, Streamline has already shut down and taken NGX (process-wide, shared
+            // with it) down too: our feature was released before that (tf3dlss_FgBeforeShutdown), and NGX
+            // must not be called any more.
+            if (!g_ngxGone) {
+                if (g_dlss.handle) NVSDK_NGX_VULKAN_ReleaseFeature(g_dlss.handle);
+                if (g_dlss.params) NVSDK_NGX_VULKAN_DestroyParameters(g_dlss.params);
+                if (g_dlss.ngxInited) NVSDK_NGX_VULKAN_Shutdown1(device);
+            }
             g_dlss = Dlss{};
         }
     }
@@ -8060,6 +8069,23 @@ TF3_EXPORT int VKAPI_CALL tf3dlss_FgGetInputs(Tf3FgInputs* out) {
 }
 
 TF3_EXPORT void VKAPI_CALL tf3dlss_FgGamePresent(VkQueue, const VkPresentInfoKHR*) { PresentBookkeeping(); }
+
+// version.dll calls this from vkDestroyDevice right before it shuts Streamline down. Streamline's shutdown
+// also shuts NGX down, which this layer shares with it, so the layer's DLSS feature is released now; after
+// it the layer makes no NGX calls. The game has finished all GPU work before destroying the device.
+TF3_EXPORT void VKAPI_CALL tf3dlss_FgBeforeShutdown() {
+    TLock lk(g_t);
+    if (g_ngxGone) return;
+    if (DeviceData* d = g_dlss.dev) {
+        RunRetired(d, true);  // includes DLSS features retired after a size change
+        if (g_dlss.handle) NVSDK_NGX_VULKAN_ReleaseFeature(g_dlss.handle);
+        if (g_dlss.params) NVSDK_NGX_VULKAN_DestroyParameters(g_dlss.params);
+        g_dlss.handle = nullptr;
+        g_dlss.params = nullptr;
+        Log("[fg] frame generation shutting down: DLSS feature released before Streamline takes NGX down");
+    }
+    g_ngxGone = true;
+}
 
 // Only to notice a GPU crash (see ReportDeviceLost): the game usually learns of it here first.
 static VKAPI_ATTR VkResult VKAPI_CALL tf3_WaitForFences(VkDevice device, uint32_t count, const VkFence* pFences,

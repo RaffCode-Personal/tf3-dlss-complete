@@ -98,6 +98,7 @@ struct Bridge {
     PFN_tf3dlss_FgAttach attach = nullptr;
     PFN_tf3dlss_FgGetInputs getInputs = nullptr;
     PFN_tf3dlss_FgGamePresent gamePresent = nullptr;
+    PFN_tf3dlss_FgBeforeShutdown beforeShutdown = nullptr;  // optional
     bool attached = false;
 } g_bridge;
 
@@ -111,6 +112,8 @@ bool AttachLayer() {
     g_bridge.attach = reinterpret_cast<PFN_tf3dlss_FgAttach>(GetProcAddress(layer, "tf3dlss_FgAttach"));
     g_bridge.getInputs = reinterpret_cast<PFN_tf3dlss_FgGetInputs>(GetProcAddress(layer, "tf3dlss_FgGetInputs"));
     g_bridge.gamePresent = reinterpret_cast<PFN_tf3dlss_FgGamePresent>(GetProcAddress(layer, "tf3dlss_FgGamePresent"));
+    g_bridge.beforeShutdown =
+        reinterpret_cast<PFN_tf3dlss_FgBeforeShutdown>(GetProcAddress(layer, "tf3dlss_FgBeforeShutdown"));
     if (!g_bridge.attach || !g_bridge.getInputs || !g_bridge.gamePresent) {
         Log("the layer has no frame generation bridge (older build?): frame generation stays off");
         return false;
@@ -614,6 +617,8 @@ VKAPI_ATTR VkResult VKAPI_CALL Hook_CreateDevice(VkPhysicalDevice phys, const Vk
 }
 VKAPI_ATTR void VKAPI_CALL Hook_DestroyDevice(VkDevice device, const VkAllocationCallbacks* alloc) {
     if (device == g_device) {
+        // the layer shares NGX with Streamline, whose shutdown takes it down: the layer lets go first
+        if (g_bridge.attached && g_bridge.beforeShutdown) g_bridge.beforeShutdown();
         SlShutdown();
         slp = SlProxies{};
     }
