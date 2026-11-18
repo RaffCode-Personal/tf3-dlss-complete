@@ -302,6 +302,7 @@ struct Config {
     int logEvery = 600;         // detailed log every N frames (0 = only the first frames)
     int perf = 0;               // 1 = measure what the layer costs (CPU and GPU), in the log and the info box
     float perfSeconds = 5.f;    // perf=1: averaging window, seconds
+    float paceSeconds = 0.f;    // >0: frame pacing report every N seconds (rendered frames and every present)
     int skipGameFsr = 0;        // don't draw the game's FSR 1 passes while DLSS/FSR 3.1 replaces their result
     int gpuCrashInfo = 0;       // GPU checkpoints + fault report in the log if the GPU crashes (off by default; needs a restart)
     int contourFix = 1;         // give the terrain contour lines an un-jittered depth (see ContourSync)
@@ -399,6 +400,7 @@ bool LoadConfig() {
         else if (k == "log_every") c.logEvery = iv;
         else if (k == "perf") c.perf = iv;
         else if (k == "perf_seconds") c.perfSeconds = std::min(std::max(fv, 1.f), 60.f);
+        else if (k == "pace_seconds") c.paceSeconds = fv <= 0.f ? 0.f : std::min(std::max(fv, 1.f), 120.f);
         else if (k == "skip_game_fsr") c.skipGameFsr = iv;
         else if (k == "gpu_crash_info") c.gpuCrashInfo = iv;
         else if (k == "contour_fix") c.contourFix = iv;
@@ -1686,6 +1688,47 @@ uint64_t g_traceUntil = 0;
 double NowMs() {
     using namespace std::chrono;
     return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
+}
+
+// Frame pacing (pace_seconds > 0): the time between the game's own frames (one per rendered frame) and between
+// all presents this layer sees, which with frame generation includes the generated ones Streamline presents. A
+// display shows a smooth picture only if both are even; frame generation bunching its presents, or hitches in the
+// game's frames, read as choppy however high the frame counter is.
+struct Pace {
+    std::mutex m;
+    double start = -1, lastReal = -1, lastAny = -1;
+    std::vector<float> real, any;
+} g_pace;
+std::string PaceSummary(std::vector<float>& v, const char* what) {
+    if (v.empty()) return std::string(what) + ": none";
+    std::sort(v.begin(), v.end());
+    auto q = [&](double f) { return v[(size_t)(f * (double)(v.size() - 1))]; };
+    double sum = 0;
+    for (float x : v) sum += x;
+    size_t over50 = 0, over100 = 0;
+    for (float x : v) over50 += x > 50.f, over100 += x > 100.f;
+    char b[320];
+    std::snprintf(b, sizeof b,
+                  "%s: %zu, avg %.2f ms, p10 %.2f, p50 %.2f, p90 %.2f, p99 %.2f, max %.1f ms; over 50 ms: %zu, over "
+                  "100 ms: %zu",
+                  what, v.size(), sum / (double)v.size(), q(0.10), q(0.50), q(0.90), q(0.99), v.back(), over50,
+                  over100);
+    return b;
+}
+void PaceNote(bool real) {
+    if (g_cfg.paceSeconds <= 0.f) return;
+    double now = NowMs();
+    std::lock_guard<std::mutex> lk(g_pace.m);
+    if (g_pace.start < 0) g_pace.start = now;
+    double& last = real ? g_pace.lastReal : g_pace.lastAny;
+    if (last >= 0) (real ? g_pace.real : g_pace.any).push_back((float)(now - last));
+    last = now;
+    if (!real || now - g_pace.start < g_cfg.paceSeconds * 1000.0) return;
+    Log("[pace] %.1f s: %s", (now - g_pace.start) / 1000.0, PaceSummary(g_pace.real, "rendered frames").c_str());
+    Log("[pace]   %s", PaceSummary(g_pace.any, "presents (with generated frames)").c_str());
+    g_pace.real.clear();
+    g_pace.any.clear();
+    g_pace.start = now;
 }
 
 // Frames per second for the info box: frames presented in the last half second or so.
@@ -8107,10 +8150,12 @@ static void PresentBookkeeping() {
         TLock lk(g_t);
         PerfPresent();  // perf=1: frame times, and the report every perf_seconds
     }
+    PaceNote(true);
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL tf3_QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pInfo) {
     if (!g_fgAttached.load(std::memory_order_acquire)) PresentBookkeeping();
+    PaceNote(false);
     DeviceData* d = GetDevice(Key(queue));
     if (d->checkpoints) NoteQueue(queue);  // Streamline presents on its own queue
     VkResult r;

@@ -593,9 +593,36 @@ VKAPI_ATTR void VKAPI_CALL Hook_DestroyInstance(VkInstance instance, const VkAll
 VKAPI_ATTR VkResult VKAPI_CALL Hook_EnumeratePhysicalDevices(VkInstance i, uint32_t* n, VkPhysicalDevice* d) {
     return VIA_SL(EnumeratePhysicalDevices)(i, n, d);
 }
+HWND g_gameWindow = nullptr;
 VKAPI_ATTR VkResult VKAPI_CALL Hook_CreateWin32SurfaceKHR(VkInstance i, const VkWin32SurfaceCreateInfoKHR* ci,
                                                           const VkAllocationCallbacks* a, VkSurfaceKHR* out) {
+    if (ci) g_gameWindow = ci->hwnd;
     return VIA_SL(CreateWin32SurfaceKHR)(i, ci, a, out);
+}
+
+// The game's window against its monitor. Windows can hand a swapchain straight to the display (independent
+// flip, which frame generation's pacing and G-Sync rely on) only if it covers the monitor exactly; a window a
+// pixel larger or smaller is composed by the desktop window manager instead.
+void LogWindow(const VkSwapchainCreateInfoKHR* ci) {
+    HWND w = g_gameWindow;
+    if (!w || !IsWindow(w)) return;
+    RECT wr{}, cr{};
+    GetWindowRect(w, &wr);
+    GetClientRect(w, &cr);
+    POINT tl{0, 0};
+    ClientToScreen(w, &tl);
+    MONITORINFOEXA mi{};
+    mi.cbSize = sizeof mi;
+    GetMonitorInfoA(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST), &mi);
+    LONG style = GetWindowLongA(w, GWL_STYLE), ex = GetWindowLongA(w, GWL_EXSTYLE);
+    const RECT& m = mi.rcMonitor;
+    bool covers = tl.x == m.left && tl.y == m.top && cr.right == m.right - m.left && cr.bottom == m.bottom - m.top;
+    Log("window: client %ldx%ld at %ld,%ld, window rect %ld,%ld-%ld,%ld, monitor %s %ld,%ld-%ld,%ld, style 0x%lx%s%s, "
+        "ex 0x%lx; swapchain %ux%u, %u images -> %s",
+        cr.right, cr.bottom, tl.x, tl.y, wr.left, wr.top, wr.right, wr.bottom, mi.szDevice, m.left, m.top, m.right,
+        m.bottom, (unsigned long)style, (style & WS_POPUP) ? " popup" : "", (style & WS_CAPTION) ? " caption" : "",
+        (unsigned long)ex, ci->imageExtent.width, ci->imageExtent.height, ci->minImageCount,
+        covers ? "covers the monitor exactly" : "does NOT cover the monitor exactly (composed by the desktop)");
 }
 VKAPI_ATTR void VKAPI_CALL Hook_DestroySurfaceKHR(VkInstance i, VkSurfaceKHR s, const VkAllocationCallbacks* a) {
     VIA_SL(DestroySurfaceKHR)(i, s, a);
@@ -628,6 +655,7 @@ VKAPI_ATTR void VKAPI_CALL Hook_DestroyDevice(VkDevice device, const VkAllocatio
 VKAPI_ATTR VkResult VKAPI_CALL Hook_CreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInfoKHR* ci,
                                                        const VkAllocationCallbacks* alloc, VkSwapchainKHR* out) {
     VkSwapchainCreateInfoKHR patched = *ci;
+    LogWindow(ci);
     if (g_deviceReady && g_vsyncOffRequired && ci->presentMode == VK_PRESENT_MODE_FIFO_KHR &&
         real_GetPhysicalDeviceSurfacePresentModesKHR) {
         // Frame generation paces frames itself and needs VSync off on Vulkan.
