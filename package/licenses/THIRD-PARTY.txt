@@ -2,7 +2,9 @@ TF3-DLSS - third-party components
 =================================
 
 TF3-DLSS's own source code (the layer, version.dll, shaders and scripts) is MIT
-licensed: see TF3-DLSS-LICENSE.txt. The MIT license does not cover the NVIDIA
+licensed: see TF3-DLSS-LICENSE.txt. It is a fork of TF3-DLSS by Lucas Ravanello
+Mokwa (https://github.com/lucasmokwa/tf3-dlss, MIT), and version.dll contains code
+adapted from DLSS Frame Generation for Transport Fever 3 by WhiteTortoise (below). The MIT license does not cover the NVIDIA
 parts: bin\VkLayer_tf3_dlss.dll has NVIDIA's NGX SDK library linked into it,
 and bin\nvngx_dlss.dll is NVIDIA's DLSS runtime. Those stay under NVIDIA's
 terms (NVIDIA-DLSS-SDK-LICENSE.txt and the terms of use below).
@@ -37,6 +39,29 @@ The optional sharpening pass used with DLSS is contrast-adaptive sharpening
 written for this mod, modelled on the approach of AMD FidelityFX CAS.
 
 
+Frame generation: NVIDIA Streamline, DLSS Frame Generation, Reflex
+------------------------------------------------------------------
+Files:    bin\streamline\sl.interposer.dll, sl.common.dll, sl.dlss_g.dll,
+          sl.reflex.dll, sl.pcl.dll (Streamline 2.14.1 production runtime),
+          bin\nvngx_dlssg.dll and bin\streamline\nvngx_dlssg.dll (DLSS Frame
+          Generation runtime), bin\streamline\NvLowLatencyVk.dll (Reflex), all
+          unmodified
+Source:   NVIDIA Streamline SDK, https://github.com/NVIDIA-RTX/Streamline
+License:  Streamline SDK: MIT, see NVIDIA-Streamline-LICENSE.txt. DLSS Frame
+          Generation: NVIDIA RTX SDKs license (bin\streamline\nvngx_dlss.license.txt).
+          Reflex: NVIDIA SDK license (bin\streamline\reflex.license.txt).
+Note:     NVIDIA, GeForce RTX, DLSS and Reflex are trademarks of NVIDIA
+          Corporation. TF3-DLSS is not made or endorsed by NVIDIA.
+
+
+DLSS Frame Generation for Transport Fever 3 (WhiteTortoise)
+-----------------------------------------------------------
+Files:    parts of version.dll (the frame generation host)
+Source:   https://github.com/WhiteTortoise/transportfever3-dlss-framegen
+License:  MIT, Copyright (c) 2026 WhiteTortoise.
+          See WhiteTortoise-framegen-LICENSE.txt
+
+
 Vulkan headers
 --------------
 Files:    Khronos Vulkan headers, used to build VkLayer_tf3_dlss.dll
@@ -46,8 +71,9 @@ License:  Apache License 2.0 (or MIT), see Vulkan-Headers-Apache-2.0.txt
 
 Terms of use for the NVIDIA components
 --------------------------------------
-bin\nvngx_dlss.dll and the NVIDIA code in bin\VkLayer_tf3_dlss.dll belong to
-NVIDIA Corporation and its licensors. You may use them only together with
+bin\nvngx_dlss.dll, bin\nvngx_dlssg.dll, the files in bin\streamline\ and the
+NVIDIA code in bin\VkLayer_tf3_dlss.dll belong to NVIDIA Corporation and its
+licensors. You may use them only together with
 TF3-DLSS. You may not redistribute them separately from TF3-DLSS, sell, rent
 or sublicense them, modify them, reverse engineer, decompile or disassemble
 them, or remove their copyright or other proprietary notices. They are

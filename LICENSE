@@ -1,6 +1,7 @@
 MIT License
 
 Copyright (c) 2026 Lucas
+Copyright (c) 2026 RaffCode (TF3-DLSS FG: changes and additions since October 2026, see THIRD_PARTY_NOTICES.md)
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -23,3 +24,6 @@ SOFTWARE.
 This license covers the source code in this repository. The NVIDIA DLSS runtime
 (nvngx_dlss.dll) and the AMD FidelityFX runtime (amd_fidelityfx_vk.dll) shipped in
 release packages are covered by their own licenses (see licenses/ in a release).
+Parts of layer/proxy/fg_host.cpp come from WhiteTortoise's MIT-licensed frame generation
+mod; NVIDIA Streamline's runtime (frame generation) ships under NVIDIA's terms. See
+THIRD_PARTY_NOTICES.md.

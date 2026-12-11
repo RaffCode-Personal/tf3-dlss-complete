@@ -15,6 +15,11 @@
 // MIT): its Streamline setup, frame markers and camera constants, which work in the game. Its own
 // detection of depth / scene / camera is replaced by the layer's inputs.
 //
+// Portions Copyright (c) 2026 WhiteTortoise (src/streamline.cpp, src/vk_hooks.cpp, src/main.cpp of
+// that project): MIT License. Its full copyright and permission notice is in THIRD_PARTY_NOTICES.md
+// and, in releases, in TF3-DLSS\licenses\WhiteTortoise-framegen-LICENSE.txt.
+// Copyright (c) 2026 the TF3-DLSS FG authors (named in LICENSE): everything else in this file. MIT License.
+//
 // Settings (TF3-DLSS\tf3_dlss.cfg): frame_generation=1 to enable (needs a restart),
 // fg_frames=1..3 frames generated per rendered frame (2 and 3 need an RTX 50 series card),
 // Ctrl+Shift+F toggles it in game. Streamline's files live in TF3-DLSS\bin\streamline\.

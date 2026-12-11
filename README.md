@@ -194,6 +194,20 @@ for players):
 
 Changes made with these keys last until the cfg file is saved again.
 
+## Credits
+
+- **[TF3-DLSS](https://github.com/lucasmokwa/tf3-dlss) by Lucas Ravanello Mokwa** (MIT): this project is a
+  fork of it. The layer, DLSS / FSR 3.1 upscaling, camera motion vectors, the drop-in `version.dll`, the test
+  harness, packaging and CI are his work.
+- **[DLSS Frame Generation for Transport Fever 3](https://github.com/WhiteTortoise/transportfever3-dlss-framegen)
+  by WhiteTortoise** (MIT): the frame generation host (`layer/proxy/fg_host.cpp`) is adapted in part from
+  it, namely its NVIDIA Streamline setup, frame markers and DLSS-G camera constants.
+- Added in this fork: vehicle and skinned-model motion vectors, frame generation fed by the layer, the MSAA
+  depth copy, crash and hang fixes and diagnostics, DLSS 5 neural rendering compatibility.
+- Uses NVIDIA DLSS, DLSS Frame Generation, Reflex and Streamline, and AMD FidelityFX Super Resolution 3.1.
+
+What came from where, file by file: `THIRD_PARTY_NOTICES.md`.
+
 ## License
 
 MIT for the source code in this repository (see `LICENSE`). Release binaries also contain NVIDIA
