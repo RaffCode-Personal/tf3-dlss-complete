@@ -5,8 +5,8 @@
     "type": "GLOBAL",
     "library_path": "./VkLayer_tf3_dlss.so",
     "api_version": "1.4.341",
-    "implementation_version": "100",
-    "description": "TF3-DLSS, test build for the harness (no DLSS, test upscaler).",
+    "implementation_version": "10000",
+    "description": "TF3-DLSS FG, test build for the harness (no DLSS, test upscaler).",
     "functions": {
       "vkNegotiateLoaderLayerInterfaceVersion": "tf3_NegotiateLoaderLayerInterfaceVersion"
     }

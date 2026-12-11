@@ -1,20 +1,23 @@
-# Every push to main builds the layer and publishes a GitHub release:
-#   - TF3_DLSS_VERSION from layer/src/layer.cpp, if that version has no release yet and is newer
-#     than the latest release (a hand bump, e.g. to 1.0.0);
-#   - otherwise the next minor version after the latest release (0.2.0 -> 0.3.0).
-# The CI build stamps that version into its own copy of layer.cpp, the layer manifests and
-# package/README.txt; nothing is committed back. Pushes that only change Markdown files are skipped.
-# Pull requests get the same build, with the zip kept as a workflow artifact instead of a release.
-# After a release, the same zip goes to Nexus Mods as a new version of the main file (see the
-# nexus job); that step is skipped when the NEXUSMODS_API_KEY secret is not set.
+# Builds TF3-DLSS FG (the layer, version.dll with frame generation, the release zip) and, when asked,
+# creates a GitHub release. It runs only when started by hand (Actions > Build and release > Run workflow):
+#   - "release" unticked: build and test only; the zip is kept as a workflow artifact;
+#   - "release" ticked (main only): the same, then a draft release tagged fg-v<version> with the zip.
+#     Look it over on the Releases page and publish it there.
+# Version: TF3_DLSS_VERSION from layer/src/layer.cpp if it is newer than this fork's latest release,
+# otherwise the next minor version after it (1.0.0 -> 1.1.0). Only this fork's own fg-v* releases count:
+# a GitHub fork carries upstream's v0.x tags (but none of its releases), and fg-v* tags can never be one of
+# them. A tag that already exists is never reused.
+# The CI build stamps the version into its own copy of layer.cpp, the layer manifests and
+# package/README.txt; nothing is committed back.
 name: Build and release
 
 on:
-  push:
-    branches: [main]
-    paths-ignore: ['**.md']
-  pull_request:
   workflow_dispatch:
+    inputs:
+      release:
+        description: 'Create a draft release (main only). Unticked: build and test only.'
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -28,12 +31,9 @@ env:
   VULKAN_SDK_VERSION: 1.4.363.0
   # NVIDIA DLSS SDK tag (https://github.com/NVIDIA/DLSS/tags). Keep it the same as the local SDK.
   DLSS_SDK_REF: v310.9.1
-  # Nexus Mods page https://www.nexusmods.com/transportfever3/mods/17 and its main file
-  # ("TF3 DLSS", file_id=51 in the Files tab download link). These are the site's per-game IDs;
-  # the nexus job looks up the API's own IDs from them. Each release becomes a new version of it.
-  NEXUS_GAME: transportfever3
-  NEXUS_MOD_ID: '17'
-  NEXUS_FILE_ID: '51'
+  # NVIDIA Streamline (frame generation). The version and the zip's SHA-256 are pinned in
+  # scripts/get_streamline.ps1; this is only the cache key.
+  STREAMLINE_VERSION: 2.14.1
 
 jobs:
   # Works out the version on a cheap Linux runner.
@@ -47,11 +47,13 @@ jobs:
       - id: v
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ inputs.release }}
         run: |
           src=$(sed -n 's/^#define TF3_DLSS_VERSION "\(.*\)"/\1/p' layer/src/layer.cpp)
-          [ -n "$src" ] || { echo "TF3_DLSS_VERSION not found in layer/src/layer.cpp"; exit 1; }
+          [[ "$src" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::TF3_DLSS_VERSION in layer/src/layer.cpp is '$src', not x.y.z"; exit 1; }
+          # this fork's releases only (fg-v*); upstream's v* tags are ignored
           latest=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq '.[].tag_name' \
-                   | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sed 's/^v//' | sort -V | tail -1)
+                   | sed -n 's/^fg-v\([0-9]*\.[0-9]*\.[0-9]*\)$/\1/p' | sort -V | tail -1)
           if [ -z "$latest" ] || [ "$(printf '%s\n%s\n' "$latest" "$src" | sort -V | tail -1)" != "$latest" ]; then
             ver=$src
           else
@@ -59,12 +61,16 @@ jobs:
             ver="$major.$((minor + 1)).0"
           fi
           publish=false
-          if [ "$GITHUB_EVENT_NAME" != pull_request ] && [ "$GITHUB_REF" = refs/heads/main ]; then
+          if [ "$RELEASE" = true ] && [ "$GITHUB_REF" = refs/heads/main ]; then
             publish=true
+          fi
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/fg-v$ver" > /dev/null 2>&1; then
+            if [ "$publish" = true ]; then echo "::error::the tag fg-v$ver exists already; bump TF3_DLSS_VERSION"; exit 1; fi
+            echo "::warning::the tag fg-v$ver exists already (fine for a test build)"
           fi
           echo "version=$ver" >> "$GITHUB_OUTPUT"
           echo "publish=$publish" >> "$GITHUB_OUTPUT"
-          echo "layer.cpp $src, latest release ${latest:-none} -> version $ver, publish=$publish"
+          echo "layer.cpp $src, latest fg release ${latest:-none} -> version $ver (tag fg-v$ver), publish=$publish"
 
   # Runs the layer in harness/fake_tf3 on Mesa's CPU Vulkan driver (lavapipe), with a test upscaler in
   # place of DLSS / FSR and the Khronos validation layer: motion vectors, the blit swap, validation.
@@ -99,7 +105,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          id=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/release.yml/runs?branch=main&event=push&status=success&per_page=1" \
+          id=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/release.yml/runs?branch=main&status=success&per_page=1" \
                --jq '.workflow_runs[0].id // empty' || true)
           # builds of main from before the harness have no results: nothing to compare with
           if [ -n "$id" ] && [ "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/artifacts?name=harness-results" \
@@ -166,6 +172,19 @@ jobs:
           $p = Start-Process $exe -ArgumentList '--root', "C:\VulkanSDK\$ver", '--accept-licenses', '--default-answer', '--confirm-command', 'install' -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "Vulkan SDK install failed (exit $($p.ExitCode))" }
 
+      # NVIDIA Streamline 2.14.1 for frame generation (version.dll hosts it; without it the build has none)
+      - name: Cache NVIDIA Streamline
+        id: sl-cache
+        uses: actions/cache@v4
+        with:
+          path: third_party/streamline
+          key: streamline-${{ env.STREAMLINE_VERSION }}-${{ hashFiles('scripts/get_streamline.ps1') }}
+
+      - name: Get NVIDIA Streamline
+        if: steps.sl-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: .\scripts\get_streamline.ps1
+
       - name: Stamp the version
         shell: bash
         env:
@@ -175,7 +194,8 @@ jobs:
           impl=$((major * 10000 + minor * 100 + patch))
           sed -i "s/^#define TF3_DLSS_VERSION \".*\"/#define TF3_DLSS_VERSION \"$VER\"/" layer/src/layer.cpp
           sed -i "s/\"implementation_version\": \"[0-9]*\"/\"implementation_version\": \"$impl\"/" layer/*.json
-          sed -i "1s/^TF3-DLSS [0-9.]*/TF3-DLSS $VER/" package/README.txt
+          sed -i "s/TF3-DLSS FG [0-9.]*:/TF3-DLSS FG $VER:/" layer/*.json
+          sed -i "1s/^TF3-DLSS FG [0-9.]*/TF3-DLSS FG $VER/" package/README.txt
           git diff --stat
 
       - name: Build
@@ -183,87 +203,24 @@ jobs:
         run: |
           $env:VULKAN_SDK = "C:\VulkanSDK\$env:VULKAN_SDK_VERSION"
           .\scripts\get_fsr.ps1
-          .\scripts\build.ps1 -DlssSdk "$env:GITHUB_WORKSPACE\_sdk\DLSS"
+          .\scripts\build.ps1 -DlssSdk "$env:GITHUB_WORKSPACE\_sdk\DLSS" -StreamlineSdk "$env:GITHUB_WORKSPACE\third_party\streamline"
 
       - name: Package
         shell: pwsh
-        run: .\scripts\package.ps1
+        run: .\scripts\package.ps1 -RequireFrameGeneration
 
       - uses: actions/upload-artifact@v4
         with:
-          name: TF3-DLSS-${{ needs.version.outputs.version }}
-          path: dist/TF3-DLSS-${{ needs.version.outputs.version }}.zip
+          name: TF3-DLSS-FG-${{ needs.version.outputs.version }}
+          path: dist/TF3-DLSS-FG-${{ needs.version.outputs.version }}.zip
 
-      - name: Publish the release
+      - name: Create the draft release
         if: needs.version.outputs.publish == 'true'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
           VER: ${{ needs.version.outputs.version }}
         run: |
-          gh release create "v$env:VER" "dist\TF3-DLSS-$env:VER.zip" `
-            --target $env:GITHUB_SHA --title "TF3-DLSS $env:VER" --generate-notes
+          gh release create "fg-v$env:VER" "dist\TF3-DLSS-FG-$env:VER.zip" --draft `
+            --target $env:GITHUB_SHA --title "TF3-DLSS FG $env:VER" --generate-notes
           if ($LASTEXITCODE -ne 0) { throw "gh release create failed (exit $LASTEXITCODE)" }
-
-  # Uploads the released zip to Nexus Mods as a new version of the main file, archives the previous
-  # version and sets the mod page version. Re-run only this job if Nexus fails; the GitHub release
-  # is already out by then.
-  nexus:
-    needs: [version, build]
-    if: needs.version.outputs.publish == 'true'
-    runs-on: ubuntu-latest
-    env:
-      # API key from https://www.nexusmods.com/settings/api-keys, stored as a repository secret.
-      NEXUSMODS_API_KEY: ${{ secrets.NEXUSMODS_API_KEY }}
-      VER: ${{ needs.version.outputs.version }}
-    steps:
-      - name: Check for the Nexus API key
-        if: env.NEXUSMODS_API_KEY == ''
-        run: echo "::notice::NEXUSMODS_API_KEY secret is not set, skipping the Nexus Mods upload."
-
-      - uses: actions/download-artifact@v4
-        if: env.NEXUSMODS_API_KEY != ''
-        with:
-          name: TF3-DLSS-${{ env.VER }}
-
-      # Nexus changelog from the release notes: "* Title by @user in .../pull/9" -> "Title (#9)".
-      - name: Changelog from the GitHub release
-        id: notes
-        if: env.NEXUSMODS_API_KEY != ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$VER" --jq .body \
-            | sed -n 's/^\* \(.*\) by @[^ ]* in .*\/pull\/\([0-9]*\).*$/\1 (#\2)/p' > changelog.txt
-          [ -s changelog.txt ] || echo "See https://github.com/$GITHUB_REPOSITORY/releases/tag/v$VER" > changelog.txt
-          cat changelog.txt
-          { echo 'text<<EOF'; cat changelog.txt; echo EOF; } >> "$GITHUB_OUTPUT"
-
-      # The upload API takes its own mod and file IDs, not the numbers in the site's URLs.
-      - name: Look up the Nexus API IDs
-        id: ids
-        if: env.NEXUSMODS_API_KEY != ''
-        run: |
-          get() { curl -fsS -H "apikey: $NEXUSMODS_API_KEY" "https://api.nexusmods.com/v3/games/$NEXUS_GAME/$1"; }
-          mod=$(get "mods/$NEXUS_MOD_ID" | jq -er .data.id)
-          file=$(get "mod-file-versions/$NEXUS_FILE_ID" | jq -er .data.file.id)
-          echo "mod $NEXUS_MOD_ID -> $mod, file $NEXUS_FILE_ID -> $file"
-          echo "mod=$mod" >> "$GITHUB_OUTPUT"
-          echo "file=$file" >> "$GITHUB_OUTPUT"
-
-      - name: Upload to Nexus Mods
-        if: env.NEXUSMODS_API_KEY != ''
-        # v1.0.0-beta.11, pinned by commit.
-        uses: Nexus-Mods/upload-action@98532f7670c27cbecc78fae03fa3e278147827e2
-        with:
-          api_key: ${{ env.NEXUSMODS_API_KEY }}
-          mod_id: ${{ steps.ids.outputs.mod }}
-          file_id: ${{ steps.ids.outputs.file }}
-          filename: TF3-DLSS-${{ env.VER }}.zip
-          version: ${{ env.VER }}
-          display_name: TF3 DLSS
-          description: TF3-DLSS ${{ env.VER }}. Release notes and source at https://github.com/${{ github.repository }}/releases/tag/v${{ env.VER }}
-          category: main
-          archive_existing_version: 'true'
-          update_mod_version: 'true'
-          changelog: ${{ steps.notes.outputs.text }}

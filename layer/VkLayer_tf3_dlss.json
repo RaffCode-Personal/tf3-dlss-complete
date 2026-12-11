@@ -5,8 +5,8 @@
     "type": "GLOBAL",
     "library_path": ".\\VkLayer_tf3_dlss.dll",
     "api_version": "1.4.341",
-    "implementation_version": "100",
-    "description": "TF3-DLSS 0.1.0: DLSS / FSR 3.1 for Transport Fever 3. Enabled by version.dll in the game folder, or by run_tf3.ps1.",
+    "implementation_version": "10000",
+    "description": "TF3-DLSS FG 1.0.0: DLSS / FSR 3.1 and frame generation for Transport Fever 3. Enabled by version.dll in the game folder, or by run_tf3.ps1.",
     "functions": {
       "vkNegotiateLoaderLayerInterfaceVersion": "tf3_NegotiateLoaderLayerInterfaceVersion"
     }

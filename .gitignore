@@ -22,3 +22,6 @@ game_shaders/
 *.user
 
 _work/
+
+# Downloaded SDKs (scripts/get_fsr.ps1, scripts/get_streamline.ps1)
+third_party/streamline/

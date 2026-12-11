@@ -1,5 +1,5 @@
-TF3-DLSS 0.1.0  -  DLSS and FSR 3.1 for Transport Fever 3
-==========================================================
+TF3-DLSS FG 1.0.0  -  DLSS, FSR 3.1 and frame generation for Transport Fever 3
+==============================================================================
 
 Replaces the game's built-in upscaler (FSR 1) with NVIDIA DLSS or AMD FSR 3.1,
 for a sharper, steadier image at the same render resolution, or the same

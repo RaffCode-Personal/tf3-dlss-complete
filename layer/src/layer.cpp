@@ -22,7 +22,10 @@
 // Copyright (c) 2026 Lucas. MIT license (see LICENSE).
 // This software contains source code provided by NVIDIA Corporation.
 
-#define TF3_DLSS_VERSION "0.1.0"
+// TF3-DLSS FG, a fork of TF3-DLSS: its own version numbers (from 1.0.0), released under the tags fg-v<version>
+// so they never meet upstream's v0.x tags. CI stamps the release version here.
+#define TF3_DLSS_VERSION "1.0.0"
+#define TF3_DLSS_NAME "TF3-DLSS FG"
 
 #include <vulkan/vulkan.h>
 #if defined(_M_X64) || defined(__x86_64__)
@@ -230,7 +233,7 @@ void WriteStatus(const std::string& reason) {
         FILE* f = OpenFile(p, L"w");
         if (!f) continue;
         std::fprintf(f,
-                     "TF3-DLSS " TF3_DLSS_VERSION " was loaded by Transport Fever 3, but did not upscale a frame.\n\n"
+                     TF3_DLSS_NAME " " TF3_DLSS_VERSION " was loaded by Transport Fever 3, but did not upscale a frame.\n\n"
                      "Reason: %s\n\n"
                      "This file is deleted automatically as soon as DLSS or FSR runs.\n"
                      "Details are in the log: %s\n"
@@ -4488,10 +4491,10 @@ bool EnsureOverlay(DeviceData* d) {
 std::vector<std::string> OverlayLines(Backend backend, const CmdState& cs, uint32_t inW, uint32_t inH) {
     char b[kOvLines][96];
     bool fsr = backend == Backend::Fsr;
-    if (fsr) std::snprintf(b[0], sizeof b[0], "TF3-DLSS " TF3_DLSS_VERSION "  FSR 3.1");
+    if (fsr) std::snprintf(b[0], sizeof b[0], TF3_DLSS_NAME " " TF3_DLSS_VERSION "  FSR 3.1");
     else if (g_cfg.preset > 0)
-        std::snprintf(b[0], sizeof b[0], "TF3-DLSS " TF3_DLSS_VERSION "  DLSS, PRESET %c", 'A' + g_cfg.preset - 1);
-    else std::snprintf(b[0], sizeof b[0], "TF3-DLSS " TF3_DLSS_VERSION "  DLSS, PRESET AUTO");
+        std::snprintf(b[0], sizeof b[0], TF3_DLSS_NAME " " TF3_DLSS_VERSION "  DLSS, PRESET %c", 'A' + g_cfg.preset - 1);
+    else std::snprintf(b[0], sizeof b[0], TF3_DLSS_NAME " " TF3_DLSS_VERSION "  DLSS, PRESET AUTO");
     std::snprintf(b[1], sizeof b[1], "%ux%u -> %ux%u (%d%%)", inW, inH, g_dlss.outW, g_dlss.outH,
                   g_dlss.outW ? (int)std::lround(100.0 * inW / g_dlss.outW) : 0);
     std::snprintf(b[2], sizeof b[2], "SHARPNESS %.1f         [CTRL+SHIFT+UP/DOWN]",
@@ -8280,7 +8283,7 @@ TF3_EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL tf3_GetDeviceProcAddr(VkDevi
 
 // Log header: what's running where, for bug reports.
 static void LogHeader() {
-    Log("TF3-DLSS %s (layer %s, built %s %s)", TF3_DLSS_VERSION, LAYER_NAME, __DATE__, __TIME__);
+    Log(TF3_DLSS_NAME " %s (layer %s, built %s %s)", TF3_DLSS_VERSION, LAYER_NAME, __DATE__, __TIME__);
 #ifdef _WIN32
     wchar_t exe[MAX_PATH] = {};
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
