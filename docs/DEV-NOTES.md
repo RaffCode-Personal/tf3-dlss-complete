@@ -75,11 +75,11 @@ How to play with the mod now: the desktop shortcut "Transport Fever 3 (DLSS mod)
 `TransportFever3.exe` directly (Steam must be running; the `steam_appid.txt` next to the exe stops it from
 relaunching itself through Steam). Started from the elevated Steam client the game runs vanilla, unless the
 layer is registered in HKLM (see Installing). Installed cfg: frame_generation=1, jitter=1,
-object_motion=1, skin_motion=1, debug_keys=0. The game folder has the mod installed again (build `c3c080d`
+object_motion=1, skin_motion=1, debug_keys=0. The game folder has the mod installed again (build `5bfe2e7`
 and later); to go vanilla, move `version.dll`, `steam_appid.txt` and `TF3-DLSS\` out.
 
 **State before the night session (superseded above):** the game folder is vanilla again (see [Uninstalled](#uninstalled)). The last
-build (`654fa3f`) runs: DLSS SR works, frame generation works and was stable for minutes, people get motion
+build (`48ed3b7`) runs: DLSS SR works, frame generation works and was stable for minutes, people get motion
 vectors. **Two known problems remain:** the game crashes when opening the menu (Esc), and the ground still
 looked "floaty" in the last test (see [Open problems](#open-problems)).
 
@@ -87,18 +87,16 @@ looked "floaty" in the last test (see [Open problems](#open-problems)).
 
 | What | Where |
 |---|---|
-| Repo (development happened in a cloud copy; synced with git bundles) | `%USERPROFILE%\Dev\tf3-dlss`, branch `work` |
-| Build | `$env:VULKAN_SDK='C:\VulkanSDK\1.4.363.0'; scripts\build.ps1 -StreamlineSdk %USERPROFILE%\Dev\tf3-framegen-nostutter\src\external\streamline` |
+| Build | `scripts\get_streamline.ps1; $env:VULKAN_SDK='C:\VulkanSDK\1.4.363.0'; scripts\build.ps1 -StreamlineSdk third_party\streamline` |
 | Outputs | `build\proxy\version.dll` (drop-in + frame generation host), `build\bin\` (layer, NGX DLLs, `streamline\`) |
 | Linux test harness | `cmake -S harness -B build/harness -G Ninja && cmake --build build/harness && harness/run.sh` (lavapipe + Khronos validation) |
-| Archive of everything removed from the game folder | `%USERPROFILE%\Dev\tf3-dlss-archive\2026-11-18\removed-from-game-folder\` |
-| Earlier FG-only mod work (WhiteTortoise, profiler stripped) | `%USERPROFILE%\Dev\tf3-framegen-nostutter` |
+| The FG-only mod this frame generation builds on | [WhiteTortoise/transportfever3-dlss-framegen](https://github.com/WhiteTortoise/transportfever3-dlss-framegen) |
 
 ### Installing a build (manual)
 
 1. Quit the game. It runs elevated (Steam does), so it can't be stopped from a normal shell; ask, don't kill.
 2. `version.dll` → game folder; `build\bin\*` → `<game>\TF3-DLSS\bin\`; `tf3_dlss.cfg` → `<game>\TF3-DLSS\`.
-3. Copy `nvngx_dlssg.dll` next to the layer (`TF3-DLSS\bin\`); since `f8ba0a8` the build does this.
+3. Copy `nvngx_dlssg.dll` next to the layer (`TF3-DLSS\bin\`); since `439e4fd` the build does this.
 4. **Elevated games need the layer registered in HKLM.** The Vulkan loader ignores `VK_ADD_LAYER_PATH` /
    `VK_INSTANCE_LAYERS` in high-integrity processes. Register the manifest (needs admin):
    `HKLM\SOFTWARE\Khronos\Vulkan\ExplicitLayers`, value name = full path to
@@ -107,7 +105,7 @@ looked "floaty" in the last test (see [Open problems](#open-problems)).
 
 ## What was built
 
-### Object motion (`159c62b`, `layer/src/obj_match.h`)
+### Object motion (`ef48cc5`, `layer/src/obj_match.h`)
 - Instances are matched frame to frame per mesh: exact position → velocity prediction → near (≤ 4 units)
   → far but unambiguous (ratio test). One-to-one.
 - A flat open-addressing table (splitmix64-spread keys) replaced node maps. Regular grid positions collided
@@ -115,7 +113,7 @@ looked "floaty" in the last test (see [Open problems](#open-problems)).
 - Synthetic tests are in `harness/obj_match_test.cpp`: fast trains, stop-and-go, passing trains, pop-in, and
   a 3000-car city.
 
-### Skinned models (`c634044`, `layer/shaders/skin_mv.vert`)
+### Skinned models (`b334af9`, `layer/shaders/skin_mv.vert`)
 - TF3 skins in the vertex shader. The joints are in `LAYOUT_UBO(3, 11) uniform Skinned { mat4 joints[45]; }`.
   `attrInfluence` is a vec4: the integer part is the joint, the fraction is the weight, and the weights sum to 1
   (0.999 counts as 1). There is no model matrix.
@@ -123,7 +121,7 @@ looked "floaty" in the last test (see [Open problems](#open-problems)).
   translation, and replays the draw with current and previous joints into the motion-vector image.
 - Exact in the harness, including on the RTX 5090 (worst 0.003 px). `skin_motion=1` (needs `object_motion=1`).
 
-### Frame generation (`143d43c`, `layer/proxy/fg_host.cpp`, `fg_bridge.h`)
+### Frame generation (`b4a14dc`, `layer/proxy/fg_host.cpp`, `fg_bridge.h`)
 - NVIDIA Streamline 2.14.1 (DLSS-G, Reflex, PCL), hosted in `version.dll`. It patches the GetProcAddress
   imports of the exe and SDL2 so `vk*` calls go through Streamline's manual hooking.
 - The layer exports `tf3dlss_FgAttach/FgGetInputs/FgGamePresent`. Inputs: depth (R32F), motion vectors
@@ -136,7 +134,7 @@ looked "floaty" in the last test (see [Open problems](#open-problems)).
 - Not done yet: waiting on DLSS-G's inputs-processing fence before the next frame overwrites the tagged
   inputs (`eValidUntilPresent`).
 
-### Robustness and diagnostics (`f8ba0a8`, `f82a381`)
+### Robustness and diagnostics (`439e4fd`, `1867900`)
 - **No GPU waits under the layer lock.** With FG, Streamline's threads submit and present through the
   layer, so `vkDeviceWaitIdle` under `g_t` could deadlock (the "froze, Windows asked to close it" hang).
   Objects the GPU may still use are now retired and destroyed 8 frames later (`Retire`, `RenewPool`).
@@ -147,7 +145,7 @@ looked "floaty" in the last test (see [Open problems](#open-problems)).
   between the layer's passes, and around the game's final blit. After a device lost it also logs the last
   32 frames (upscaled, blit swapped, FG inputs, submits) and any change in those from frame to frame.
 
-### Last commit (`654fa3f`), not working as intended in game
+### Last commit (`48ed3b7`), not working as intended in game
 - `depth_snapshot=1`: copies the scene depth into an R32F image right before the tonemap pass, and the layer
   reads that copy (see the floaty-ground finding below). It was active in game (`[depth] … use the depth
   copy`), but the ground was still reported floaty, so this is either not the whole cause or not the cause.
@@ -158,7 +156,7 @@ looked "floaty" in the last test (see [Open problems](#open-problems)).
 ## Findings
 
 ### Floaty ground: the depth the motion pass read was wrong
-Camera-test recordings (Ctrl+Shift+T, frame generation off, before `654fa3f`) checked with
+Camera-test recordings (Ctrl+Shift+T, frame generation off, before `48ed3b7`) checked with
 `tools/mvcap_check.py`:
 - The recorded depth showed the **top-left quarter of the scene at twice the scale**, as if drawn with a
   3840×2162 viewport into the 1920×1081 depth buffer. The colour was right.
@@ -192,7 +190,7 @@ Camera-test recordings (Ctrl+Shift+T, frame generation off, before `654fa3f`) ch
 - In the game's command stream, Streamline's present comes through the layer's `vkQueuePresentKHR`, so
   the layer's once-per-frame work moved to `tf3dlss_FgGamePresent` while FG is attached.
 - The first FG-only mod (WhiteTortoise) stuttered because of a profiler snapshot every 2 s. That was stripped
-  in `%USERPROFILE%\Dev\tf3-framegen-nostutter`.
+  in a local copy before its Streamline setup was adapted here.
 
 ## Open problems
 1. ~~Esc crash~~ and ~~floaty ground~~: fixed (see the update at the top).
@@ -205,8 +203,8 @@ Camera-test recordings (Ctrl+Shift+T, frame generation off, before `654fa3f`) ch
 5. Goal still ahead: good enough motion vectors for a DLSS 5 neural rendering mod.
 
 ## Uninstalled
-On 18 Nov the game folder was returned to vanilla. Everything was moved, not deleted, to
-`%USERPROFILE%\Dev\tf3-dlss-archive\2026-11-18\removed-from-game-folder\`:
+On 18 Nov the game folder was returned to vanilla. Everything was moved, not deleted, to an archive folder
+outside the game:
 - `version.dll` (the mod's drop-in and FG host)
 - `TF3-DLSS\`: layer, Streamline runtime, cfg, logs, the last crash/hang reports, the 18 Nov camera-test
   recordings (`backup-f82a381\mvcap-before-fix`), and earlier builds in `backup-*`

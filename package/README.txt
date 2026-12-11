@@ -3,8 +3,13 @@ TF3-DLSS FG 1.0.0  -  DLSS, FSR 3.1 and frame generation for Transport Fever 3
 
 Replaces the game's built-in upscaler (FSR 1) with NVIDIA DLSS or AMD FSR 3.1,
 for a sharper, steadier image at the same render resolution, or the same
-image at a lower one. Unofficial mod; not made or endorsed by Urban Games,
-NVIDIA or AMD.
+image at a lower one. With NVIDIA DLSS Frame Generation (RTX 40 / 50 series)
+it can also draw extra frames between the ones the game renders. Unofficial
+mod; not made or endorsed by Urban Games, NVIDIA or AMD.
+
+TF3-DLSS FG is a fork of TF3-DLSS by Lucas Ravanello Mokwa
+(https://github.com/lucasmokwa/tf3-dlss). Install one of them, not both.
+Releases: https://github.com/RaffCode-Personal/tf3-dlss-fg/releases
 
 
 REQUIREMENTS
@@ -12,6 +17,8 @@ REQUIREMENTS
 - Windows 10 or 11, Transport Fever 3 (Steam), Vulkan renderer (the default).
 - DLSS: an NVIDIA GeForce RTX card (20 series or newer) and a recent driver.
 - FSR 3.1: any GPU that runs the game (AMD, Intel or NVIDIA).
+- Frame generation: an NVIDIA GeForce RTX 40 or 50 series card (3x and 4x:
+  RTX 50 series only).
 
 
 INSTALL
@@ -46,6 +53,14 @@ Then, in game:
   Ctrl+Shift+U   switch between DLSS and FSR 3.1 (NVIDIA RTX cards)
 
 
+FRAME GENERATION
+----------------
+Set frame_generation=1 in tf3_dlss.cfg and restart the game. fg_frames=1 is
+2x; fg_frames=2 or 3 is 3x / 4x on RTX 50 series cards. It needs DLSS or FSR
+running, and switches VSync off while it is on. Ctrl+Shift+F turns it off and
+on in game. Its log is tf3_dlss_fg.log in this folder.
+
+
 CHOOSING AN UPSCALER
 --------------------
 upscaler=auto is the default: DLSS on NVIDIA RTX cards, FSR 3.1 otherwise.
@@ -64,12 +79,14 @@ IF SOMETHING IS WRONG
   in %TEMP%). It says why the upscaler didn't run, for example DLSS isn't
   available on the GPU (set upscaler=fsr). If there is neither that file nor
   tf3_dlss.log, the mod wasn't loaded: check that version.dll and the
-  TF3-DLSS folder are directly next to TransportFever3.exe.
+  TF3-DLSS folder are directly next to TransportFever3.exe, and that Steam
+  doesn't run as administrator (the mod stays off in a game started that
+  way, because Vulkan ignores it there).
 - tf3_dlss.log in this folder (or %TEMP%) has the details. Please attach it
   to any bug report, with your GPU and the render scale you use.
-- Smearing or ghosting behind moving things: people and animals currently get
-  camera motion only, and smoke/clouds have no depth, so some trails there
-  are expected. Anything else: please report it.
+- Smearing or ghosting behind moving things: people and animals get their
+  own motion only with object_motion=1, and smoke/clouds have no depth, so
+  some trails there are expected. Anything else: please report it.
 - Faint trails behind vehicles, or a slightly soft image: jitter and
   object_motion are off by default for now (possible crashes and graphics
   corruption with them on). You can turn them on in tf3_dlss.cfg.
@@ -84,12 +101,18 @@ Delete version.dll and the TF3-DLSS folder from the game folder.
 
 CREDITS AND LICENSES
 --------------------
-Uses NVIDIA DLSS (NVIDIA DLSS SDK) and AMD FSR 3.1 (AMD FidelityFX SDK);
-their runtimes are included unmodified.
-TF3-DLSS's own source code is MIT licensed (licenses\TF3-DLSS-LICENSE.txt).
-The NVIDIA files (bin\nvngx_dlss.dll, and the NVIDIA library inside
-bin\VkLayer_tf3_dlss.dll) are not: they may only be used with this mod, not
+TF3-DLSS by Lucas Ravanello Mokwa: the mod this one is a fork of. Frame
+generation is adapted in part from DLSS Frame Generation for Transport Fever 3
+by WhiteTortoise. The fork's code was written with Claude (Anthropic's Claude
+Code).
+Uses NVIDIA DLSS (NVIDIA DLSS SDK), NVIDIA Streamline with DLSS Frame
+Generation and Reflex, and AMD FSR 3.1 (AMD FidelityFX SDK); their runtimes are
+included unmodified.
+The mod's own source code is MIT licensed (licenses\TF3-DLSS-LICENSE.txt).
+The NVIDIA files (bin\nvngx_dlss.dll, bin\nvngx_dlssg.dll, the files in
+bin\streamline, and the NVIDIA library inside bin\VkLayer_tf3_dlss.dll) are
+not: they may only be used with this mod, not
 redistributed on their own, modified or reverse engineered. Full terms in
 licenses\THIRD-PARTY.txt.
-NVIDIA, RTX and DLSS are trademarks of NVIDIA Corporation. AMD, FidelityFX and
+NVIDIA, RTX, DLSS and Reflex are trademarks of NVIDIA Corporation. AMD, FidelityFX and
 FSR are trademarks of Advanced Micro Devices, Inc.

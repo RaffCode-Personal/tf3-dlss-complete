@@ -1,10 +1,18 @@
-# TF3-DLSS
+# TF3-DLSS FG
+
+A fork of **[TF3-DLSS](https://github.com/lucasmokwa/tf3-dlss) by Lucas Ravanello Mokwa** that adds NVIDIA DLSS
+Frame Generation, motion vectors for vehicles, people and animals, and crash fixes.
 
 NVIDIA DLSS and AMD FSR 3.1 for **Transport Fever 3**. The mod replaces the game's built-in FSR 1
 upscaler for a sharper, steadier image at the same frame rate, or more frames for the same image.
 Unofficial and experimental; not affiliated with Urban Games, NVIDIA or AMD.
 
-**[⬇ Download the latest release](https://github.com/lucasmokwa/tf3-dlss/releases/latest)**
+The fork's code was written with Claude (Anthropic's Claude Code): Claude wrote the changes, the author
+tested them in the game and decided what goes in.
+
+**[⬇ Download a release](https://github.com/RaffCode-Personal/tf3-dlss-fg/releases)**
+
+Install either TF3-DLSS or TF3-DLSS FG, not both: they use the same files in the game folder.
 
 ## Install
 
@@ -18,6 +26,11 @@ newer); FSR 3.1 works on any GPU, and the mod picks the right one for you.
    67% (Quality) or 50% (Performance) for more frames, or 100% for native-resolution anti-aliasing
    (DLAA).
 
+**Frame generation** (NVIDIA RTX 40 or 50 series): set `frame_generation=1` in `tf3_dlss.cfg` and
+restart the game. It draws one frame between each two the game renders (`fg_frames=2` or `3` for
+3x / 4x on an RTX 50 series card), from the same motion vectors and depth the upscaler uses. It needs
+DLSS or FSR running. **Ctrl+Shift+F** turns it off and on in game; its log is `tf3_dlss_fg.log`.
+
 Settings are in `tf3_dlss.cfg` in the mod folder; every line is explained there, and changes apply
 as soon as the file is saved, also while playing. To compare with the game's own upscaling in game,
 set `debug_keys=1`: then **Ctrl+Shift+D** turns the upscaler on and off and **Ctrl+Shift+U**
@@ -25,7 +38,8 @@ switches between DLSS and FSR.
 
 **Update:** close the game and copy the new zip's contents over the old ones.
 **Uninstall:** delete `version.dll` and the `TF3-DLSS` folder from the game folder.
-**Not working?** See `TF3-DLSS\README.txt`. If the mod couldn't start, it leaves a
+**Not working?** See `TF3-DLSS\README.txt`. If Steam runs as administrator, the game does too, and the
+mod then stays off (Windows' Vulkan loader ignores it in elevated programs); start Steam normally. If the mod couldn't start, it leaves a
 `TF3-DLSS-DID-NOT-START.txt` in the `TF3-DLSS` folder that says why. Bug reports: attach `tf3_dlss.log` from the same
 folder, with your GPU and resolution scale.
 
@@ -45,6 +59,8 @@ written to the registry or outside the game folder, and no other program sees th
 - People and animals (skinned models) get their own motion with `object_motion=1` (`skin_motion` in the cfg).
 - Smoke, clouds and other effects without depth get no motion vectors and can trail.
 - Vulkan renderer only (TF3's only renderer).
+- With frame generation, the interface is copied into the generated frames, so city labels can flicker a
+  little while the camera moves.
 
 ---
 
@@ -70,11 +86,12 @@ loads it, it sets `VK_ADD_LAYER_PATH` to `TF3-DLSS\bin` and adds `VK_LAYER_TF3_d
 
 | Folder | Contents |
 |---|---|
-| `layer/` | Layer source (`src/layer.cpp`), shaders (`shaders/`), `version.dll` stand-in (`proxy/`), CMake project, layer manifest |
-| `scripts/` | `build.ps1`, `run_tf3.ps1` (dev launch), `run_validation.ps1`, `get_fsr.ps1`, `package.ps1` |
+| `layer/` | Layer source (`src/layer.cpp`), shaders (`shaders/`), `version.dll` stand-in and frame generation host (`proxy/`), CMake project, layer manifest |
+| `scripts/` | `build.ps1`, `run_tf3.ps1` (dev launch), `run_validation.ps1`, `get_fsr.ps1`, `get_streamline.ps1`, `package.ps1`; `autotest/` drives the game for unattended tests |
 | `package/` | Files shipped as-is in a release: `README.txt`, `licenses/` |
 | `third_party/ffx-api/` | AMD FidelityFX API headers (MIT); the runtime DLL is downloaded into `bin/`, not committed |
-| `tools/` | RenderDoc analysis scripts used during development |
+| `tools/` | RenderDoc analysis scripts, `mvcap_check.py` for the camera test's recordings |
+| `docs/` | `DEV-NOTES.md`: how object motion, skinned motion and frame generation work, and the crash hunts |
 | `tf3_dlss.cfg` | Settings, documented line by line (the release copy) |
 
 ## Building
@@ -88,8 +105,11 @@ Needs Windows with:
 ```powershell
 cd scripts
 .\get_fsr.ps1        # once: AMD's signed amd_fidelityfx_vk.dll (FidelityFX SDK v1.1.4)
-.\build.ps1          # -> build\bin: VkLayer_tf3_dlss.dll, manifest, nvngx_dlss.dll, amd_fidelityfx_vk.dll
-                     #    build\proxy: version.dll
+.\get_streamline.ps1 # once: NVIDIA Streamline 2.14.1 into third_party\streamline (frame generation)
+.\build.ps1 -StreamlineSdk ..\third_party\streamline
+                     # -> build\bin: VkLayer_tf3_dlss.dll, manifest, nvngx_dlss.dll, amd_fidelityfx_vk.dll,
+                     #    nvngx_dlssg.dll, streamline\ (Streamline's runtime)
+                     #    build\proxy: version.dll (with the frame generation host)
 .\run_tf3.ps1        # starts TF3 with the layer from build\bin (log: logs\layer.log)
 ```
 
@@ -153,25 +173,25 @@ next to the numbers of the latest build of `main` and the change.
 
 ## Releasing
 
-Every push to `main` is released by GitHub Actions (`.github/workflows/release.yml`), as the next
-minor version after the latest release (0.2.0, 0.3.0, ...). Pushes that only change Markdown files
-are skipped. The workflow stamps the version into its own copy of `layer.cpp`, the manifests and
-`package/README.txt`, runs `package.ps1` and publishes `TF3-DLSS-<version>.zip`; nothing is committed
-back and binaries are never committed.
+Releases are made by hand: *Actions → Build and release → Run workflow* (`.github/workflows/release.yml`).
+Unticked, "release" only builds and tests, and keeps the zip as the run's artifact. Ticked, on `main`, it
+also creates a **draft** release; look it over on the Releases page and publish it there.
 
-For a bigger jump (say 1.0.0), set `TF3_DLSS_VERSION` in `layer/src/layer.cpp` to it: a version newer
-than the latest release is used as is. Before pushing, make sure `tf3_dlss.cfg` has the developer
-options off, or the package step fails.
+TF3-DLSS FG has its own version numbers, starting at 1.0.0, and its releases are tagged `fg-v<version>`
+(`fg-v1.0.0`, `fg-v1.1.0`, ...). A GitHub fork carries upstream's `v0.x` tags, so the fork's tags have their
+own prefix and can never be one of them. The next version is `TF3_DLSS_VERSION` in `layer/src/layer.cpp` if
+that is newer than the latest `fg-v` release, otherwise the next minor version after it; an existing tag is
+never reused. The workflow stamps the version into its own copy of `layer.cpp`, the manifests and
+`package/README.txt`, runs `package.ps1 -RequireFrameGeneration` and attaches `TF3-DLSS-FG-<version>.zip`;
+nothing is committed back and binaries are never committed. The info box and the log's first line show
+"TF3-DLSS FG" and the version, so reports from this fork and from upstream can be told apart.
+
+Before a release, make sure `tf3_dlss.cfg` has the developer options off, or the package step fails.
 
 The CI build fetches the DLSS SDK from [NVIDIA/DLSS](https://github.com/NVIDIA/DLSS) at the tag in
-`DLSS_SDK_REF`, the Vulkan SDK from LunarG and the FSR runtime with `get_fsr.ps1`. Pull requests get the
-same build, with the zip under the run's artifacts instead of a release.
-
-After the release, the `nexus` job uploads the same zip to the
-[Nexus Mods page](https://www.nexusmods.com/transportfever3/mods/17) as a new version of the main file
-(`NEXUS_FILE_ID`), archives the previous version, sets the page's version and adds the release's PR
-titles as the changelog. It needs a Nexus API key in the `NEXUSMODS_API_KEY` repository secret and is
-skipped without one. If Nexus fails, re-run just that job; the GitHub release is already out.
+`DLSS_SDK_REF`, the Vulkan SDK from LunarG, the FSR runtime with `get_fsr.ps1` and NVIDIA Streamline 2.14.1
+from [NVIDIA-RTX/Streamline](https://github.com/NVIDIA-RTX/Streamline/releases) with `get_streamline.ps1`
+(SHA-256 pinned).
 
 ## Hotkeys
 
@@ -203,7 +223,8 @@ Changes made with these keys last until the cfg file is saved again.
   by WhiteTortoise** (MIT): the frame generation host (`layer/proxy/fg_host.cpp`) is adapted in part from
   it, namely its NVIDIA Streamline setup, frame markers and DLSS-G camera constants.
 - Added in this fork: vehicle and skinned-model motion vectors, frame generation fed by the layer, the MSAA
-  depth copy, crash and hang fixes and diagnostics, DLSS 5 neural rendering compatibility.
+  depth copy, crash and hang fixes and diagnostics, DLSS 5 neural rendering compatibility. Written with
+  Claude (Anthropic's Claude Code).
 - Uses NVIDIA DLSS, DLSS Frame Generation, Reflex and Streamline, and AMD FidelityFX Super Resolution 3.1.
 
 What came from where, file by file: `THIRD_PARTY_NOTICES.md`.
@@ -211,10 +232,11 @@ What came from where, file by file: `THIRD_PARTY_NOTICES.md`.
 ## License
 
 MIT for the source code in this repository (see `LICENSE`). Release binaries also contain NVIDIA
-code that the MIT license doesn't cover: `VkLayer_tf3_dlss.dll` links NVIDIA's NGX SDK library, and
-`nvngx_dlss.dll` is NVIDIA's DLSS runtime. Those stay under NVIDIA's terms, which the release passes
+code that the MIT license doesn't cover: `VkLayer_tf3_dlss.dll` links NVIDIA's NGX SDK library,
+`nvngx_dlss.dll` is NVIDIA's DLSS runtime, and `nvngx_dlssg.dll` and `NvLowLatencyVk.dll` are DLSS Frame
+Generation and Reflex (Streamline's own DLLs are MIT). Those stay under NVIDIA's terms, which the release passes
 on to players. The FSR runtime is AMD's, under MIT. See `package/licenses/THIRD-PARTY.txt`.
 
-This software contains source code provided by NVIDIA Corporation. NVIDIA, RTX and DLSS are
+This software contains source code provided by NVIDIA Corporation. NVIDIA, RTX, DLSS and Reflex are
 trademarks of NVIDIA Corporation; AMD, FidelityFX and FSR are trademarks of Advanced Micro
 Devices, Inc.

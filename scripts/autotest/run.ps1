@@ -3,6 +3,7 @@ param([string]$Name = 'run', [hashtable]$Cfg = @{})
 # needed), with cfg values set; click Continue in the main menu and Start Game after loading; wait
 # until the game's FSR pass (the 3D world) shows up; focus the window.
 . $PSScriptRoot\ctl.ps1
+if (-not $env:TF3_GAME_DIR) { throw 'Set $env:TF3_GAME_DIR to the game folder first (see README.md)' }
 $g = $env:TF3_GAME_DIR; $d = "$g\TF3-DLSS"
 if (Get-Process TransportFever3 -ErrorAction SilentlyContinue) { 'already running'; return }
 $c = "$d\tf3_dlss.cfg"; $t = Get-Content $c -Raw

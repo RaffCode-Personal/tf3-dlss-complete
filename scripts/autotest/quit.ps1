@@ -1,5 +1,6 @@
 # Close the game: ask its window first, then end the process. Keeps the run's logs.
 param([string]$Keep = '')
+if (-not $env:TF3_GAME_DIR) { throw 'Set $env:TF3_GAME_DIR to the game folder first (see README.md)' }
 $g = $env:TF3_GAME_DIR
 $p = Get-Process TransportFever3 -ErrorAction SilentlyContinue
 if ($p) {

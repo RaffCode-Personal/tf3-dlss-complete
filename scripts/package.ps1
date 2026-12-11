@@ -48,6 +48,7 @@ if (Test-Path (Join-Path $sl 'sl.interposer.dll')) {
 }
 Copy-Item $proxy $rel
 Copy-Item (Join-Path $pkg 'licenses\*') (Join-Path $out 'licenses')
+Copy-Item (Join-Path $root 'LICENSE') (Join-Path $out 'licenses\TF3-DLSS-LICENSE.txt')  # (one copy of the notice, in git)
 Copy-Item (Join-Path $pkg 'README.txt') $out
 Copy-Item (Join-Path $root 'tf3_dlss.cfg') $out
 
