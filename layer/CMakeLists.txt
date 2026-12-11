@@ -5,6 +5,10 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # Static CRT so the DLL has no runtime dependencies of its own (matches nvsdk_ngx_s.lib)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+if(MSVC)
+  # The DLLs name their .pdb by file name only, not by the folder they were built in (no user names in releases).
+  add_link_options("/PDBALTPATH:%_PDB%")
+endif()
 
 if(DEFINED ENV{VULKAN_SDK})
   set(VULKAN_SDK "$ENV{VULKAN_SDK}")

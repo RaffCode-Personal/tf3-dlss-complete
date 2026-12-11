@@ -2,6 +2,8 @@
 # the pinned SHA-256 and unpacks what the build needs (include\ and the production DLLs in bin\x64) into
 # third_party\streamline. Then build with: scripts\build.ps1 -StreamlineSdk third_party\streamline
 # Nothing of it is kept in git; the zip is about 270 MB and is deleted after unpacking.
+#   -Zip <file>  use a streamline-sdk-v2.14.1.zip already on disk instead of downloading it (kept)
+param([string]$Zip)
 $ErrorActionPreference = 'Stop'
 $root    = Split-Path -Parent $PSScriptRoot
 $dir     = Join-Path $root 'third_party\streamline'
@@ -15,20 +17,24 @@ if ((Test-Path $stamp) -and (Get-Content $stamp -Raw).Trim() -eq $version -and (
     return
 }
 
-$zip = Join-Path ([IO.Path]::GetTempPath()) "streamline-sdk-v$version.zip"
-Write-Host "Downloading $url"
-$ProgressPreference = 'SilentlyContinue'  # (the progress bar makes Invoke-WebRequest very slow)
-Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
-$hash = (Get-FileHash $zip -Algorithm SHA256).Hash
+if ($Zip) {
+    $file = (Resolve-Path $Zip).Path
+} else {
+    $file = Join-Path ([IO.Path]::GetTempPath()) "streamline-sdk-v$version.zip"
+    Write-Host "Downloading $url"
+    $ProgressPreference = 'SilentlyContinue'  # (the progress bar makes Invoke-WebRequest very slow)
+    Invoke-WebRequest -Uri $url -OutFile $file -UseBasicParsing
+}
+$hash = (Get-FileHash $file -Algorithm SHA256).Hash
 if ($hash -ne $sha256) {
-    Remove-Item $zip
+    if (-not $Zip) { Remove-Item $file }
     throw "The download doesn't match Streamline $version's SHA-256 (got $hash). Not using it."
 }
 
 if (Test-Path $dir) { Remove-Item $dir -Recurse -Force }
 New-Item -ItemType Directory -Force $dir | Out-Null
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-$z = [IO.Compression.ZipFile]::OpenRead($zip)
+$z = [IO.Compression.ZipFile]::OpenRead($file)
 try {
     foreach ($e in $z.Entries) {
         $n = $e.FullName
@@ -40,6 +46,6 @@ try {
         [IO.Compression.ZipFileExtensions]::ExtractToFile($e, $dst, $true)
     }
 } finally { $z.Dispose() }
-Remove-Item $zip
+if (-not $Zip) { Remove-Item $file }
 Set-Content $stamp $version -Encoding ascii
 Write-Host "OK: Streamline $version in $dir" -ForegroundColor Green
