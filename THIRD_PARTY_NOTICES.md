@@ -49,7 +49,7 @@ SOFTWARE.
 
 ## Changes and additions since the fork
 
-Copyright (c) 2026 the TF3-DLSS FG authors (named in `LICENSE`), MIT: object motion matching, skinned-model motion vectors, frame
+Copyright (c) 2026 RaffCode, MIT (see `LICENSE`): object motion matching, skinned-model motion vectors, frame
 generation hosting and the layer bridge, the MSAA depth copy, the blit and exit crash fixes, the hang watchdog
 and GPU crash report additions, DLSS 5 neural rendering compatibility, camera window handling, frame pacing
 diagnostics, unattended test scripts, the motion vector checker: every commit after upstream's `af11fb4`.
