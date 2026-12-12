@@ -1,7 +1,13 @@
-# TF3-DLSS FG
+# DLSS Complete
 
 A fork of **[TF3-DLSS](https://github.com/lucasmokwa/tf3-dlss) by Lucas Ravanello Mokwa** that adds NVIDIA DLSS
-Frame Generation, motion vectors for vehicles, people and animals, and crash fixes.
+Frame Generation, motion vectors for vehicles, people and animals, and crash fixes. The frame generation
+builds in part on **[DLSS Frame Generation for Transport Fever 3](https://github.com/WhiteTortoise/transportfever3-dlss-framegen)
+by WhiteTortoise**, whose NVIDIA Streamline setup it adapts.
+
+**DLSS 5 neural rendering:** tested to work together with the RenoDX DLSS 5 neural rendering add-on for
+ReShade (ReShade 6.8, Vulkan, on an RTX 5090). Don't install RHI's `dlss5-bridge` add-on for this game: in
+testing it stopped neural rendering from working.
 
 NVIDIA DLSS and AMD FSR 3.1 for **Transport Fever 3**. The mod replaces the game's built-in FSR 1
 upscaler for a sharper, steadier image at the same frame rate, or more frames for the same image.
@@ -12,7 +18,7 @@ tested them in the game and decided what goes in.
 
 **[⬇ Download a release](https://github.com/RaffCode-Personal/tf3-dlss-fg/releases)**
 
-Install either TF3-DLSS or TF3-DLSS FG, not both: they use the same files in the game folder.
+Install either TF3-DLSS or DLSS Complete, not both: they use the same files in the game folder.
 
 ## Install
 
