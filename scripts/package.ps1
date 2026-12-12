@@ -2,7 +2,7 @@
 # into the game folder, next to TransportFever3.exe:
 #   dist\release\version.dll           enables the layer for the game (build\proxy)
 #   dist\release\TF3-DLSS\             README.txt, tf3_dlss.cfg, licenses\, bin\ (layer + runtimes)
-#   dist\TF3-DLSS-FG-<ver>.zip
+#   dist\DLSS-Complete-<ver>.zip
 # Run build.ps1 (Release) first. Upload the zip to the GitHub release; it's not kept in git.
 #   -RequireFrameGeneration  fail unless the build has frame generation (Streamline found by build.ps1);
 #                            the release workflow uses it
@@ -52,7 +52,7 @@ Copy-Item (Join-Path $root 'LICENSE') (Join-Path $out 'licenses\TF3-DLSS-LICENSE
 Copy-Item (Join-Path $pkg 'README.txt') $out
 Copy-Item (Join-Path $root 'tf3_dlss.cfg') $out
 
-$zip = Join-Path $dist "TF3-DLSS-FG-$ver.zip"
+$zip = Join-Path $dist "DLSS-Complete-$ver.zip"
 if (Test-Path $zip) { Remove-Item $zip }
 Compress-Archive -Path (Join-Path $rel '*') -DestinationPath $zip
 Get-ChildItem $rel -Recurse -File | ForEach-Object { '{0,10:N0}  {1}' -f $_.Length, $_.FullName.Substring($rel.Length + 1) }

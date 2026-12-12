@@ -16,7 +16,7 @@ Unofficial and experimental; not affiliated with Urban Games, NVIDIA or AMD.
 The fork's code was written with Claude (Anthropic's Claude Code): Claude wrote the changes, the author
 tested them in the game and decided what goes in.
 
-**[⬇ Download a release](https://github.com/RaffCode-Personal/tf3-dlss-fg/releases)**
+**[⬇ Download a release](https://github.com/RaffCode-Personal/tf3-dlss-complete/releases)**
 
 Install either TF3-DLSS or DLSS Complete, not both: they use the same files in the game folder.
 
@@ -183,14 +183,14 @@ Releases are made by hand: *Actions → Build and release → Run workflow* (`.g
 Unticked, "release" only builds and tests, and keeps the zip as the run's artifact. Ticked, on `main`, it
 also creates a **draft** release; look it over on the Releases page and publish it there.
 
-TF3-DLSS FG has its own version numbers, starting at 1.0.0, and its releases are tagged `fg-v<version>`
-(`fg-v1.0.0`, `fg-v1.1.0`, ...). A GitHub fork carries upstream's `v0.x` tags, so the fork's tags have their
+DLSS Complete has its own version numbers, starting at 1.0.0, and its releases are tagged `dlss-complete-v<version>`
+(`dlss-complete-v1.0.0`, `dlss-complete-v1.1.0`, ...). A GitHub fork carries upstream's `v0.x` tags, so the fork's tags have their
 own prefix and can never be one of them. The next version is `TF3_DLSS_VERSION` in `layer/src/layer.cpp` if
-that is newer than the latest `fg-v` release, otherwise the next minor version after it; an existing tag is
+that is newer than the latest `dlss-complete-v` release, otherwise the next minor version after it; an existing tag is
 never reused. The workflow stamps the version into its own copy of `layer.cpp`, the manifests and
-`package/README.txt`, runs `package.ps1 -RequireFrameGeneration` and attaches `TF3-DLSS-FG-<version>.zip`;
+`package/README.txt`, runs `package.ps1 -RequireFrameGeneration` and attaches `DLSS-Complete-<version>.zip`;
 nothing is committed back and binaries are never committed. The info box and the log's first line show
-"TF3-DLSS FG" and the version, so reports from this fork and from upstream can be told apart.
+"DLSS Complete" and the version, so reports from this fork and from upstream can be told apart.
 
 Before a release, make sure `tf3_dlss.cfg` has the developer options off, or the package step fails.
 

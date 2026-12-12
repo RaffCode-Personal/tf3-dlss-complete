@@ -1,4 +1,4 @@
-TF3-DLSS FG 1.0.0  -  DLSS, FSR 3.1 and frame generation for Transport Fever 3
+DLSS Complete 1.0.0  -  DLSS, FSR 3.1 and frame generation for Transport Fever 3
 ==============================================================================
 
 Replaces the game's built-in upscaler (FSR 1) with NVIDIA DLSS or AMD FSR 3.1,
@@ -7,9 +7,9 @@ image at a lower one. With NVIDIA DLSS Frame Generation (RTX 40 / 50 series)
 it can also draw extra frames between the ones the game renders. Unofficial
 mod; not made or endorsed by Urban Games, NVIDIA or AMD.
 
-TF3-DLSS FG is a fork of TF3-DLSS by Lucas Ravanello Mokwa
+DLSS Complete is a fork of TF3-DLSS by Lucas Ravanello Mokwa
 (https://github.com/lucasmokwa/tf3-dlss). Install one of them, not both.
-Releases: https://github.com/RaffCode-Personal/tf3-dlss-fg/releases
+Releases: https://github.com/RaffCode-Personal/tf3-dlss-complete/releases
 
 
 REQUIREMENTS

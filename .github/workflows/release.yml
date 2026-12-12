@@ -1,11 +1,11 @@
-# Builds TF3-DLSS FG (the layer, version.dll with frame generation, the release zip) and, when asked,
+# Builds DLSS Complete (the layer, version.dll with frame generation, the release zip) and, when asked,
 # creates a GitHub release. It runs only when started by hand (Actions > Build and release > Run workflow):
 #   - "release" unticked: build and test only; the zip is kept as a workflow artifact;
-#   - "release" ticked (main only): the same, then a draft release tagged fg-v<version> with the zip.
+#   - "release" ticked (main only): the same, then a draft release tagged dlss-complete-v<version> with the zip.
 #     Look it over on the Releases page and publish it there.
 # Version: TF3_DLSS_VERSION from layer/src/layer.cpp if it is newer than this fork's latest release,
-# otherwise the next minor version after it (1.0.0 -> 1.1.0). Only this fork's own fg-v* releases count:
-# a GitHub fork carries upstream's v0.x tags (but none of its releases), and fg-v* tags can never be one of
+# otherwise the next minor version after it (1.0.0 -> 1.1.0). Only this fork's own dlss-complete-v* releases count:
+# a GitHub fork carries upstream's v0.x tags (but none of its releases), and dlss-complete-v* tags can never be one of
 # them. A tag that already exists is never reused.
 # The CI build stamps the version into its own copy of layer.cpp, the layer manifests and
 # package/README.txt; nothing is committed back.
@@ -51,9 +51,9 @@ jobs:
         run: |
           src=$(sed -n 's/^#define TF3_DLSS_VERSION "\(.*\)"/\1/p' layer/src/layer.cpp)
           [[ "$src" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::TF3_DLSS_VERSION in layer/src/layer.cpp is '$src', not x.y.z"; exit 1; }
-          # this fork's releases only (fg-v*); upstream's v* tags are ignored
+          # this fork's releases only (dlss-complete-v*); upstream's v* tags are ignored
           latest=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq '.[].tag_name' \
-                   | sed -n 's/^fg-v\([0-9]*\.[0-9]*\.[0-9]*\)$/\1/p' | sort -V | tail -1)
+                   | sed -n 's/^dlss-complete-v\([0-9]*\.[0-9]*\.[0-9]*\)$/\1/p' | sort -V | tail -1)
           if [ -z "$latest" ] || [ "$(printf '%s\n%s\n' "$latest" "$src" | sort -V | tail -1)" != "$latest" ]; then
             ver=$src
           else
@@ -64,13 +64,13 @@ jobs:
           if [ "$RELEASE" = true ] && [ "$GITHUB_REF" = refs/heads/main ]; then
             publish=true
           fi
-          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/fg-v$ver" > /dev/null 2>&1; then
-            if [ "$publish" = true ]; then echo "::error::the tag fg-v$ver exists already; bump TF3_DLSS_VERSION"; exit 1; fi
-            echo "::warning::the tag fg-v$ver exists already (fine for a test build)"
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/dlss-complete-v$ver" > /dev/null 2>&1; then
+            if [ "$publish" = true ]; then echo "::error::the tag dlss-complete-v$ver exists already; bump TF3_DLSS_VERSION"; exit 1; fi
+            echo "::warning::the tag dlss-complete-v$ver exists already (fine for a test build)"
           fi
           echo "version=$ver" >> "$GITHUB_OUTPUT"
           echo "publish=$publish" >> "$GITHUB_OUTPUT"
-          echo "layer.cpp $src, latest fg release ${latest:-none} -> version $ver (tag fg-v$ver), publish=$publish"
+          echo "layer.cpp $src, latest release ${latest:-none} -> version $ver (tag dlss-complete-v$ver), publish=$publish"
 
   # Runs the layer in harness/fake_tf3 on Mesa's CPU Vulkan driver (lavapipe), with a test upscaler in
   # place of DLSS / FSR and the Khronos validation layer: motion vectors, the blit swap, validation.
@@ -194,8 +194,8 @@ jobs:
           impl=$((major * 10000 + minor * 100 + patch))
           sed -i "s/^#define TF3_DLSS_VERSION \".*\"/#define TF3_DLSS_VERSION \"$VER\"/" layer/src/layer.cpp
           sed -i "s/\"implementation_version\": \"[0-9]*\"/\"implementation_version\": \"$impl\"/" layer/*.json
-          sed -i "s/TF3-DLSS FG [0-9.]*:/TF3-DLSS FG $VER:/" layer/*.json
-          sed -i "1s/^TF3-DLSS FG [0-9.]*/TF3-DLSS FG $VER/" package/README.txt
+          sed -i "s/DLSS Complete [0-9.]*:/DLSS Complete $VER:/" layer/*.json
+          sed -i "1s/^DLSS Complete [0-9.]*/DLSS Complete $VER/" package/README.txt
           git diff --stat
 
       - name: Build
@@ -211,8 +211,8 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: TF3-DLSS-FG-${{ needs.version.outputs.version }}
-          path: dist/TF3-DLSS-FG-${{ needs.version.outputs.version }}.zip
+          name: DLSS-Complete-${{ needs.version.outputs.version }}
+          path: dist/DLSS-Complete-${{ needs.version.outputs.version }}.zip
 
       - name: Create the draft release
         if: needs.version.outputs.publish == 'true'
@@ -221,6 +221,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VER: ${{ needs.version.outputs.version }}
         run: |
-          gh release create "fg-v$env:VER" "dist\TF3-DLSS-FG-$env:VER.zip" --draft `
-            --target $env:GITHUB_SHA --title "TF3-DLSS FG $env:VER" --generate-notes
+          gh release create "dlss-complete-v$env:VER" "dist\DLSS-Complete-$env:VER.zip" --draft `
+            --target $env:GITHUB_SHA --title "DLSS Complete $env:VER" --generate-notes
           if ($LASTEXITCODE -ne 0) { throw "gh release create failed (exit $LASTEXITCODE)" }

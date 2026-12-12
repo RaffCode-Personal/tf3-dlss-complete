@@ -22,10 +22,10 @@
 // Copyright (c) 2026 Lucas. MIT license (see LICENSE).
 // This software contains source code provided by NVIDIA Corporation.
 
-// TF3-DLSS FG, a fork of TF3-DLSS: its own version numbers (from 1.0.0), released under the tags fg-v<version>
+// DLSS Complete, a fork of TF3-DLSS: its own version numbers (from 1.0.0), released under the tags dlss-complete-v<version>
 // so they never meet upstream's v0.x tags. CI stamps the release version here.
 #define TF3_DLSS_VERSION "1.0.0"
-#define TF3_DLSS_NAME "TF3-DLSS FG"
+#define TF3_DLSS_NAME "DLSS Complete"
 
 #include <vulkan/vulkan.h>
 #if defined(_M_X64) || defined(__x86_64__)
